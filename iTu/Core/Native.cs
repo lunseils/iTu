@@ -249,6 +249,10 @@ internal static class Native
     [DllImport("dwmapi.dll")]
     public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out RECT rect, int size);
 
+    /// <summary>阻塞到 DWM 完成下一次合成。返回 0 表示成功；DWM 关闭时返回错误码。</summary>
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmFlush();
+
     [DllImport("user32.dll")]
     public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 

@@ -22,6 +22,18 @@ internal static class Program
             return;
         }
 
+        if (args.Length > 0 && args[0] == "ink")
+        {
+            InkBench();
+            return;
+        }
+
+        if (args.Length > 0 && args[0] == "inkform")
+        {
+            InkFormBench();
+            return;
+        }
+
         CopyBench();
     }
 
@@ -72,6 +84,282 @@ internal static class Program
             Console.WriteLine();
 
             Marshal.FreeHGlobal(dib);
+        }
+    }
+
+    // ---------------------------------------------------------------- 标注绘制基准
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmFlush();
+
+    private static void InkBench()
+    {
+        const int w = 1920, h = 1080;
+        const int strokes = 20, pointsPerStroke = 40;
+
+        var rnd = new Random(7);
+        var list = new List<iTu.Core.Annotation>(strokes);
+        for (int i = 0; i < strokes; i++)
+        {
+            var pen = new iTu.Core.PenAnnotation
+            {
+                Stroke = Color.FromArgb(255, 240, 80, 80),
+                StrokeWidth = 3f
+            };
+            float x = rnd.Next(40, w - 300), y = rnd.Next(40, h - 300);
+            for (int k = 0; k < pointsPerStroke; k++)
+            {
+                pen.Points.Add(new PointF(x, y));
+                x += rnd.Next(-8, 14);
+                y += rnd.Next(-8, 14);
+            }
+            list.Add(pen);
+        }
+
+        using var bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+        using var g = Graphics.FromImage(bmp);
+        var offset = new PointF(0, 0);
+
+        iTu.Ui.OverlayInk.Draw(g, list, offset);   // 预热
+
+        var sw = Stopwatch.StartNew();
+        for (int i = 0; i < 60; i++) iTu.Ui.OverlayInk.Draw(g, list, offset);
+        sw.Stop();
+        double newMs = sw.Elapsed.TotalMilliseconds / 60;
+
+        // 旧实现等价写法：每条标注各自 Save / Translate / Draw / Restore
+        sw.Restart();
+        for (int i = 0; i < 60; i++)
+        {
+            foreach (var a in list)
+            {
+                var st = g.Save();
+                g.TranslateTransform(-offset.X, -offset.Y);
+                a.Draw(g);
+                g.Restore(st);
+            }
+        }
+        sw.Stop();
+        double oldMs = sw.Elapsed.TotalMilliseconds / 60;
+
+        Console.WriteLine($"标注绘制基准：{strokes} 笔 × {pointsPerStroke} 点，画布 {w}×{h}");
+        Console.WriteLine($"  旧实现（逐条 Save/Translate/Restore）  {oldMs,7:F3} ms/帧");
+        Console.WriteLine($"  新实现（外层一次 Save/Translate）      {newMs,7:F3} ms/帧");
+        Console.WriteLine($"  节省                                  {oldMs - newMs,7:F3} ms   提速 {oldMs / newMs,5:F2}×");
+        Console.WriteLine();
+
+        Console.WriteLine("DWM 合成同步（替代原固定 140/220ms 等待）");
+        DwmFlush();                                 // 预热
+        int fail = 0;
+        sw.Restart();
+        for (int i = 0; i < 30; i++) if (DwmFlush() != 0) fail++;
+        sw.Stop();
+        double flushMs = sw.Elapsed.TotalMilliseconds / 30;
+        Console.WriteLine($"  DwmFlush 平均 {flushMs:F2} ms（失败 {fail}/30）");
+        Console.WriteLine($"  相比固定 140 ms 每次保存节省约 {140 - flushMs:F0} ms");
+        Console.WriteLine($"  相比固定 220 ms 每次隐藏窗口节省约 {220 - flushMs:F0} ms");
+    }
+
+    // ---------------------------------------------------------------- 标注缓存验证
+
+    private static void InkFormBench()
+    {
+        const int w = 1920, h = 1080;
+        const int strokes = 20, pointsPerStroke = 40;
+
+        using var form = new iTu.Ui.OverlayForm(new Rectangle(0, 0, w, h)) { MagnifierVisible = false };
+        form.Bounds = new Rectangle(0, 0, w, h);
+
+        using var snap = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(snap)) g.Clear(Color.FromArgb(255, 30, 34, 42));
+        form.Snapshot = snap;
+
+        form.Location = new Point(-30000, -30000);
+        form.Show();
+        form.SyncWindowMetrics();
+        form.Prepare();
+
+        var o = form.PixelOrigin;
+        var sel = new Rectangle(o.X + 200, o.Y + 150, 1200, 800);
+        form.Selection = sel;
+
+        var rnd = new Random(7);
+        var list = new List<iTu.Core.Annotation>(strokes);
+        for (int i = 0; i < strokes; i++)
+        {
+            var pen = new iTu.Core.PenAnnotation
+            {
+                Stroke = Color.FromArgb(255, 235, 90, 90),
+                StrokeWidth = 3f
+            };
+            float x = sel.Left + rnd.Next(30, sel.Width - 120);
+            float y = sel.Top + rnd.Next(30, sel.Height - 120);
+            for (int k = 0; k < pointsPerStroke; k++)
+            {
+                pen.Points.Add(new PointF(x, y));
+                x += rnd.Next(-8, 14);
+                y += rnd.Next(-8, 14);
+            }
+            list.Add(pen);
+        }
+
+        form.Ink = list;
+        form.ActiveInk = null;
+
+        // A：缓存命中路径
+        form.InkRevision = 1;
+        form.Render(sel);
+        ulong hashA = HashSurface(form);
+        var imgA = GrabRegion(form, sel);
+
+        // B：强制重建缓存（revision 变化）
+        form.InkRevision = 2;
+        form.Render(sel);
+        ulong hashB = HashSurface(form);
+        var imgB = GrabRegion(form, sel);
+
+        Console.WriteLine($"标注图层缓存一致性（{strokes} 笔 × {pointsPerStroke} 点）");
+        Console.WriteLine($"  缓存命中哈希 = {hashA:X16}");
+        Console.WriteLine($"  重建缓存哈希 = {hashB:X16}");
+        Console.WriteLine($"  像素一致：{(hashA == hashB ? "PASS" : "FAIL")}");
+        if (hashA != hashB)
+        {
+            int diff = CountDiff(imgA, imgB, out var first);
+            Console.WriteLine($"  差异像素 = {diff}  首个差异位置 = {first}");
+            imgA.Save(System.IO.Path.Combine(OutDir, "ink_a.png"), ImageFormat.Png);
+            imgB.Save(System.IO.Path.Combine(OutDir, "ink_b.png"), ImageFormat.Png);
+        }
+        Console.WriteLine();
+
+        // 基线：同尺寸脏区但不含标注，用于分离出"标注那部分"的真实成本
+        form.Ink = Array.Empty<iTu.Core.Annotation>();
+        form.InkRevision++;
+        form.Render(sel);
+        var sw0 = Stopwatch.StartNew();
+        for (int i = 0; i < 120; i++) form.Render(sel);
+        sw0.Stop();
+        double baseMs = sw0.Elapsed.TotalMilliseconds / 120;
+        form.Ink = list;
+
+        // 性能对照
+        form.InkRevision = 10;
+        form.Render(sel);
+        var sw = Stopwatch.StartNew();
+        for (int i = 0; i < 120; i++) form.Render(sel);
+        sw.Stop();
+        double hitMs = sw.Elapsed.TotalMilliseconds / 120;
+
+        sw.Restart();
+        for (int i = 0; i < 120; i++) { form.InkRevision++; form.Render(sel); }
+        sw.Stop();
+        double rebuildMs = sw.Elapsed.TotalMilliseconds / 120;
+
+        Console.WriteLine($"  无标注基线 {baseMs,7:F3} ms/帧");
+        Console.WriteLine($"  缓存命中   {hitMs,7:F3} ms/帧   （标注部分 {(hitMs - baseMs) * 1000,6:F0} µs）");
+        Console.WriteLine($"  每帧重建   {rebuildMs,7:F3} ms/帧   （标注部分 {(rebuildMs - baseMs) * 1000,6:F0} µs）");
+        Console.WriteLine($"  提速       {(rebuildMs - baseMs) / Math.Max(0.0001, hitMs - baseMs),7:F2}×（按标注部分计）");
+
+        // 另存一份，便于人工核对标注位置是否与选区对齐（回归检查点）
+        var finalImg = GrabRegion(form, sel);
+        finalImg.Save(System.IO.Path.Combine(OutDir, "ink_cache_check.png"), ImageFormat.Png);
+        Console.WriteLine($"  已保存选区截图：{System.IO.Path.Combine(OutDir, "ink_cache_check.png")}");
+
+        form.Hide();
+    }
+
+    private static string OutDir
+    {
+        get
+        {
+            var d = System.IO.Path.Combine(System.IO.Path.GetFullPath(".."), "verify");
+            System.IO.Directory.CreateDirectory(d);
+            return d;
+        }
+    }
+
+    private static Bitmap GrabRegion(iTu.Ui.OverlayForm form, Rectangle screenRect)
+    {
+        var fi = typeof(iTu.Ui.OverlayForm).GetField("_surface",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        var sb = (Bitmap)fi!.GetValue(form)!;
+        var o = form.PixelOrigin;
+        var local = new Rectangle(screenRect.X - o.X, screenRect.Y - o.Y, screenRect.Width, screenRect.Height);
+
+        var crop = new Bitmap(local.Width, local.Height, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(crop))
+            g.DrawImage(sb, new Rectangle(0, 0, local.Width, local.Height), local, GraphicsUnit.Pixel);
+        return crop;
+    }
+
+    private static int CountDiff(Bitmap a, Bitmap b, out string first)
+    {
+        first = "无";
+        if (a.Width != b.Width || a.Height != b.Height) { first = "尺寸不一致"; return -1; }
+
+        int count = 0;
+        int w = a.Width;
+        var da = a.LockBits(new Rectangle(0, 0, w, a.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        var db = b.LockBits(new Rectangle(0, 0, w, b.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            unsafe
+            {
+                for (int y = 0; y < a.Height; y++)
+                {
+                    byte* pa = (byte*)da.Scan0 + y * da.Stride;
+                    byte* pb = (byte*)db.Scan0 + y * db.Stride;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int i = x * 4;
+                        if (pa[i] != pb[i] || pa[i + 1] != pb[i + 1] ||
+                            pa[i + 2] != pb[i + 2] || pa[i + 3] != pb[i + 3])
+                        {
+                            if (count == 0)
+                                first = $"({x},{y}) A={pa[i]},{pa[i + 1]},{pa[i + 2]},{pa[i + 3]} B={pb[i]},{pb[i + 1]},{pb[i + 2]},{pb[i + 3]}";
+                            count++;
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            a.UnlockBits(da);
+            b.UnlockBits(db);
+        }
+        return count;
+    }
+
+    private static ulong HashSurface(iTu.Ui.OverlayForm form)
+    {
+        var fi = typeof(iTu.Ui.OverlayForm).GetField("_surface",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        if (fi?.GetValue(form) is not Bitmap bmp) return 0;
+
+        var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height),
+            ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+        try
+        {
+            unsafe
+            {
+                ulong hash = 14695981039346656037UL;
+                byte* p = (byte*)data.Scan0;
+                int len = bmp.Width * 4;
+                for (int y = 0; y < bmp.Height; y++)
+                {
+                    byte* row = p + y * data.Stride;
+                    for (int x = 0; x < len; x++)
+                    {
+                        hash ^= row[x];
+                        hash *= 1099511628211UL;
+                    }
+                }
+                return hash;
+            }
+        }
+        finally
+        {
+            bmp.UnlockBits(data);
         }
     }
 

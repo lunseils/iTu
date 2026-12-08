@@ -1,6 +1,7 @@
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
+using System.Runtime.InteropServices;
 using iTu.Core;
 
 namespace iTu.Ui;
@@ -26,6 +27,19 @@ public sealed class OverlayForm : Form
 {
     private const int WM_DPICHANGED = 0x02E0;
     private const int WM_SETCURSOR = 0x0020;
+
+    /// <summary>
+    /// 会话请求"合帧重绘"的自定义消息。
+    ///
+    /// 鼠标事件来自 WH_MOUSE_LL 钩子，回调运行在本线程；一旦在回调里同步完成
+    /// 整帧绘制 + UpdateLayeredWindow，就会阻塞全系统的鼠标输入链，表现为
+    /// 鼠标轨迹与光标更新滞后（超过 300ms 还会被系统摘钩）。
+    /// 因此回调只更新状态机状态，渲染改为投递这条消息，由消息泵统一合成一帧。
+    /// </summary>
+    public const int WM_APP_REDRAW = 0x8000 + 0x101;
+
+    [DllImport("user32.dll")]
+    private static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
     /// <summary>
     /// 整个截图编辑器只有这一个窗口：WS_EX_LAYERED 分层窗口，覆盖整个虚拟桌面。
@@ -194,6 +208,26 @@ public sealed class OverlayForm : Form
     /// <summary>遮罩层上的标注（屏幕坐标）。</summary>
     public IReadOnlyList<Core.Annotation> Ink { get; set; } = Array.Empty<Core.Annotation>();
 
+    /// <summary>
+    /// 标注结构版本，由会话在增删笔画时递增。用于判断标注图层缓存是否失效。
+    /// </summary>
+    public long InkRevision { get; set; }
+
+    /// <summary>
+    /// 正在绘制中的那一笔。它每帧都在变，必须排除在图层缓存之外单独绘制，
+    /// 否则缓存每帧都要重建，等于没有缓存。
+    /// </summary>
+    public Core.Annotation? ActiveInk { get; set; }
+
+    /// <summary>已提交笔画的栅格缓存（与选区同尺寸，坐标原点 = 选区左上角）。</summary>
+    private Bitmap? _inkLayer;
+    private InkCacheKey _inkKey;
+    private bool _inkLayerValid;
+
+    private readonly Core.Annotation[] _activeInkArr = new Core.Annotation[1];
+
+    private readonly record struct InkCacheKey(long Revision, Rectangle Selection, Point Origin, Size Surface);
+
     /// <summary>鼠标位置（虚拟桌面物理坐标）。</summary>
     public Point CursorPos { get; set; }
 
@@ -307,6 +341,19 @@ public sealed class OverlayForm : Form
         g.DrawImage(_snapshot, dstClipped, srcClipped, GraphicsUnit.Pixel);
     }
 
+    /// <summary>快照是否完整覆盖客户区局部矩形 dst（决定能否跳过压暗底图拷贝）。</summary>
+    private bool SnapshotCovers(Rectangle dst)
+    {
+        if (_snapshot == null || dst.Width <= 0 || dst.Height <= 0) return false;
+
+        var srcFull = new Rectangle(
+            PixelOrigin.X - VirtualBounds.Left + dst.X,
+            PixelOrigin.Y - VirtualBounds.Top + dst.Y,
+            dst.Width, dst.Height);
+
+        return new Rectangle(0, 0, _snapshot.Width, _snapshot.Height).Contains(srcFull);
+    }
+
     /// <summary>把压暗底图的脏区搬到窗口上（1:1 拷贝）。</summary>
     private void BlitDimmed(Graphics g, Rectangle clip)
     {
@@ -321,9 +368,11 @@ public sealed class OverlayForm : Form
         var sel = ToLocal(Selection);
         var inSel = sel.Width > 0 && sel.Height > 0 ? Rectangle.Intersect(r, sel) : Rectangle.Empty;
 
-        // 脏区完全落在选区内（拖选、画标注的常见情形）：
-        // 只拷一次清晰画面即可，省掉压暗底图的整块拷贝。
-        if (_snapshot != null && !inSel.IsEmpty && inSel == r)
+        // 脏区完全落在选区内、且快照能完整覆盖这块区域时：只拷一次清晰画面，
+        // 省掉压暗底图的整块拷贝。
+        // 注意：快照未覆盖（多屏负坐标、快照尺寸变化、抓屏失败）时不能走这条捷径，
+        // 否则该区域没有任何像素被重写，上一帧的标注/边框会叠加成重影。
+        if (!inSel.IsEmpty && inSel == r && SnapshotCovers(r))
         {
             BlitSnapshot(g, r);
             return;
@@ -349,6 +398,46 @@ public sealed class OverlayForm : Form
     // 分层窗口的内容由 Render() 提交；WinForms 的 OnPaint 不再参与绘制。
     protected override void OnPaint(PaintEventArgs e) { }
     protected override void OnPaintBackground(PaintEventArgs e) { }
+
+    /// <summary>
+    /// 取（必要时重建）已提交笔画的栅格缓存。
+    ///
+    /// 缓存与选区同尺寸、原点在选区左上角：选区不动时连续绘制只做位块拷贝；
+    /// 选区变化（拖控制点）或笔画增删才重建一次。正在绘制的笔画由调用方单独画。
+    /// </summary>
+    private Bitmap? GetInkLayer(Rectangle selLocal, Rectangle selScreen)
+    {
+        if (selLocal.Width <= 0 || selLocal.Height <= 0) return null;
+
+        var key = new InkCacheKey(InkRevision, selLocal, PixelOrigin, PixelSize);
+        if (_inkLayerValid && _inkKey == key && _inkLayer != null) return _inkLayer;
+
+        if (_inkLayer == null || _inkLayer.Width != selLocal.Width || _inkLayer.Height != selLocal.Height)
+        {
+            _inkLayer?.Dispose();
+            _inkLayer = new Bitmap(selLocal.Width, selLocal.Height, PixelFormat.Format32bppPArgb);
+        }
+
+        using (var lg = Graphics.FromImage(_inkLayer))
+        {
+            lg.Clear(Color.Transparent);
+            lg.SetClip(new Rectangle(0, 0, selLocal.Width, selLocal.Height));
+            // 传入选区左上角的屏幕坐标：OverlayInk.Draw 内部 Translate(-offset)，
+            // 得到"屏幕坐标 → 缓存局部坐标"的换算。
+            OverlayInk.Draw(lg, CommittedInk(), new PointF(selScreen.X, selScreen.Y));
+        }
+
+        _inkKey = key;
+        _inkLayerValid = true;
+        return _inkLayer;
+    }
+
+    private IEnumerable<Core.Annotation> CommittedInk()
+    {
+        var active = ActiveInk;
+        foreach (var a in Ink)
+            if (!ReferenceEquals(a, active)) yield return a;
+    }
 
     /// <summary>所有 UI 画进同一张位图（这里只负责画，不负责提交）。</summary>
     private void PaintFrame(Graphics g, Rectangle clip, Rectangle full)
@@ -403,17 +492,32 @@ public sealed class OverlayForm : Form
             DrawSelectionFrame(g, sel, clip);
 
         // 4.4) 在遮罩层上直接画标注（不跳转编辑器）
-        //      脏区若与选区完全不相交（例如只有胶囊悬停或提示条在重绘），
-        //      不必逐笔遍历全部标注：取消/悬停时这是每帧都发生的纯浪费。
         if (Ink.Count > 0 && sel.Width > 0 && clip.IntersectsWith(sel))
         {
-            var state = g.Save();
-            g.SetClip(sel);
-            // 标注存屏幕坐标，Graphics 是浮层客户区坐标。
-            // 偏移必须是窗口真实原点 PixelOrigin（不是选区左上角），
-            // 否则选区不在屏幕原点时整批标注会整体偏移，出现"预览与出图不一致"。
-            OverlayInk.Draw(g, Ink, new PointF(PixelOrigin.X, PixelOrigin.Y));
-            g.Restore(state);
+            // 已提交笔画走栅格缓存：逐笔矢量重绘在 20 笔 × 40 点时约 1.25 ms/帧，
+            // 缓存后每帧只剩一次位块拷贝，正在画的那一笔再单独叠加。
+            var layer = GetInkLayer(sel, Selection);
+            if (layer != null)
+            {
+                var src = Rectangle.Intersect(clip, sel);
+                if (src.Width > 0 && src.Height > 0)
+                {
+                    var inLayer = new Rectangle(src.X - sel.X, src.Y - sel.Y, src.Width, src.Height);
+                    g.DrawImage(layer, src, inLayer, GraphicsUnit.Pixel);
+                }
+            }
+
+            if (ActiveInk != null)
+            {
+                var state = g.Save();
+                g.SetClip(sel);
+                // 标注存屏幕坐标，Graphics 是浮层客户区坐标。
+                // 偏移必须是窗口真实原点 PixelOrigin（不是选区左上角），
+                // 否则选区不在屏幕原点时整批标注会整体偏移，出现"预览与出图不一致"。
+                _activeInkArr[0] = ActiveInk;
+                OverlayInk.Draw(g, _activeInkArr, new PointF(PixelOrigin.X, PixelOrigin.Y));
+                g.Restore(state);
+            }
         }
 
         // 4.5) 胶囊工具栏：与圆角胶囊、扩拉线同处**这一个图层**，
@@ -904,8 +1008,25 @@ public sealed class OverlayForm : Form
         _lensGrid = grid;
     }
 
+    /// <summary>合帧重绘请求（会话订阅后执行真正的 Redraw）。</summary>
+    public event Action? RedrawRequested;
+
+    /// <summary>投递一次合帧重绘；已有排队请求时不重复投递。窗口未创建时返回 false。</summary>
+    public bool PostRedraw()
+    {
+        if (!IsHandleCreated) return false;
+        return PostMessage(Handle, WM_APP_REDRAW, IntPtr.Zero, IntPtr.Zero);
+    }
+
     protected override void WndProc(ref Message m)
     {
+        if (m.Msg == WM_APP_REDRAW)
+        {
+            RedrawRequested?.Invoke();
+            m.Result = IntPtr.Zero;
+            return;
+        }
+
         if (m.Msg == WM_SETCURSOR)
         {
             // 截图态的光标由会话决定：脏区内"移动"、控制点上"缩放"、胶囊上"手型"。
@@ -934,6 +1055,9 @@ public sealed class OverlayForm : Form
         if (disposing)
         {
             DropDimmed();
+            _inkLayer?.Dispose();
+            _inkLayer = null;
+            _inkLayerValid = false;
             _surfaceGraphics?.Dispose();
             _surfaceGraphics = null;
             _surface?.Dispose();

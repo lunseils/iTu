@@ -75,21 +75,31 @@ public static class OverlayInk
     {
         g.SmoothingMode = SmoothingMode.AntiAlias;
 
-        foreach (var a in items)
+        // 所有标注共用同一个平移：Save/Translate 提到循环外。
+        // 原先每条标注各自 Save + Translate + Restore，20 笔时就是 60 次
+        // 图形状态往返；各 Annotation.Draw 都不修改传入 Graphics 的状态
+        // （马赛克/模糊/序号只改自己内部临时 Graphics），因此可以安全合并。
+        var state = g.Save();
+        g.TranslateTransform(-offset.X, -offset.Y);
+        try
         {
-            var state = g.Save();
-            g.TranslateTransform(-offset.X, -offset.Y);
-            try
+            foreach (var a in items)
             {
-                // 需要源图的类型（马赛克/模糊）在保存合成时已有 Source 注入
-                a.Draw(g);
+                try
+                {
+                    // 需要源图的类型（马赛克/模糊）在保存合成时已有 Source 注入
+                    a.Draw(g);
+                }
+                catch (Exception ex)
+                {
+                    // 单条标注绘制失败不影响其余；但必须留日志，
+                    // 否则预览"少了一条"却完全无从排查。
+                    Core.Log.Info($"[ink] 预览绘制失败 {a.GetType().Name}: {ex.Message}");
+                }
             }
-            catch (Exception ex)
-            {
-                // 单条标注绘制失败不影响其余；但必须留日志，
-                // 否则预览"少了一条"却完全无从排查。
-                Core.Log.Info($"[ink] 预览绘制失败 {a.GetType().Name}: {ex.Message}");
-            }
+        }
+        finally
+        {
             g.Restore(state);
         }
     }

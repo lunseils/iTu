@@ -131,6 +131,12 @@ public sealed class OverlaySession : IDisposable
 
     private readonly List<Core.Annotation> _strokes = new();
 
+    /// <summary>
+    /// 标注结构版本：增删笔画时递增，供浮层的"标注图层缓存"判断是否需要重建。
+    /// 内容不变的移动/悬停不递增，缓存才能跨帧复用。
+    /// </summary>
+    private long _inkRevision;
+
     /// <summary>被撤销掉的笔画（"重做"取回用；新画一笔即作废）。</summary>
     private readonly List<Core.Annotation> _redo = new();
 
@@ -212,6 +218,7 @@ public sealed class OverlaySession : IDisposable
         Tool = null;
         Selection = Rectangle.Empty;
         _strokes.Clear();
+        _inkRevision++;
         DropRedo();
         _active = null;
         _inkActive = false;
@@ -234,6 +241,7 @@ public sealed class OverlaySession : IDisposable
         _lastStrokeCount = -1;
         _lastDragging = false;
         _lastShadowEnabled = false;
+        _paintPosted = false;
         _downCount = _moveCount = _upCount = 0;
         _noInputWarned = false;
         _lastDownTick = 0;
@@ -291,6 +299,7 @@ public sealed class OverlaySession : IDisposable
             MagnifierVisible = _settings.ShowMagnifier
         };
         form.KeyDown += OnKeyDown;
+        form.RedrawRequested += OnRedrawRequested;
         _forms.Add(form);
         if (_settings.ShowMagnifier)
             _magnifierBuffers[form] = new Bitmap(MagnifierGrid, MagnifierGrid, PixelFormat.Format32bppArgb);
@@ -388,7 +397,7 @@ public sealed class OverlaySession : IDisposable
 
                 // 真正截屏发生在"保存"这一刻：浮层已关闭，给 DWM 一点时间撤掉，
                 // 再从活屏抓一次；抓取失败退回会话快照。
-                PumpMessages(140);
+                WaitComposited(140);
 
                 Result = GrabLive(clipped) ?? CropSnapshot(clipped);
 
@@ -728,6 +737,7 @@ public sealed class OverlaySession : IDisposable
             {
                 DropRedo();          // 新笔画让"重做"的历史作废（与常规编辑器语义一致）
                 _strokes.Add(_active);
+                _inkRevision++;
                 Redraw();
                 return;
             }
@@ -789,7 +799,7 @@ public sealed class OverlaySession : IDisposable
         {
             _bar.MoveTo(new Point(p.X - _barGrab.X, p.Y - _barGrab.Y), _virtualBounds);
             UpdateCursor(p);
-            Redraw();
+            RequestRedraw();
             return;
         }
 
@@ -802,7 +812,7 @@ public sealed class OverlaySession : IDisposable
             _barDrag = false;
             HideMagnifier();
             UpdateCursor(p);
-            Redraw();
+            RequestRedraw();
             return;
         }
         _bar.PointerLeave();
@@ -811,7 +821,7 @@ public sealed class OverlaySession : IDisposable
         if (_popup != null)
         {
             _popup.PointerMove(p);
-            if (_popup.Contains(p)) { HideMagnifier(); Redraw(); return; }
+            if (_popup.Contains(p)) { HideMagnifier(); RequestRedraw(); return; }
             _popup.PointerLeave();
         }
         // 拖调节条时指针几乎必然滑出飞层（它只有一行高）：只要还在拖，
@@ -820,15 +830,15 @@ public sealed class OverlaySession : IDisposable
         {
             fly.PointerMove(p);
             HideMagnifier();
-            Redraw();
+            RequestRedraw();
             return;
         }
-        if (_flyVisible && _fly != null && _fly.HintText != null) { _fly.PointerLeave(); Redraw(); }
+        if (_flyVisible && _fly != null && _fly.HintText != null) { _fly.PointerLeave(); RequestRedraw(); }
 
         if (_active != null)
         {
             ExtendStroke(_active, _inkStart, p);
-            Redraw();
+            RequestRedraw();
             return;
         }
 
@@ -873,7 +883,7 @@ public sealed class OverlaySession : IDisposable
 
         UpdateMagnifier(p);
         UpdateCursor(p);
-        Redraw();
+        RequestRedraw();
     }
 
     // ---------------- 光标形态 ----------------
@@ -1262,7 +1272,7 @@ public sealed class OverlaySession : IDisposable
         _hiddenWindows.Add(target.Handle);
         Log.Info($"[bar] 隐藏窗口 \"{target.Title}\" hwnd=0x{target.Handle.ToInt64():X}");
 
-        PumpMessages(220);                        // 等 DWM 真的把它撤下去
+        WaitComposited(220);                      // 等 DWM 真的把它撤下去
         Recapture();
 
         var name = target.Title.Length > 16 ? target.Title[..16] + "…" : target.Title;
@@ -1337,6 +1347,7 @@ public sealed class OverlaySession : IDisposable
                     var last = _strokes[^1];
                     _strokes.RemoveAt(_strokes.Count - 1);
                     _redo.Add(last);
+                    _inkRevision++;
                 }
                 Redraw();
                 break;
@@ -1348,6 +1359,7 @@ public sealed class OverlaySession : IDisposable
                     var back = _redo[^1];
                     _redo.RemoveAt(_redo.Count - 1);
                     _strokes.Add(back);
+                    _inkRevision++;
                 }
                 Redraw();
                 break;
@@ -1391,12 +1403,28 @@ public sealed class OverlaySession : IDisposable
         _redo.Clear();
     }
 
-    private static void PumpMessages(int totalMs)
+    /// <summary>
+    /// 等窗口变化被合成到屏幕。
+    ///
+    /// 原先固定 `PumpMessages(140/220)` 硬等，每次出图都要付满这段时间。
+    /// `DwmFlush` 阻塞到下一次合成（约 1 帧）即返回，
+    /// 只有 DWM 不可用（远程桌面 / 经典主题返回错误码）时才退回定时等待。
+    /// </summary>
+    private static void WaitComposited(int fallbackMs)
     {
-        var until = Environment.TickCount64 + totalMs;
+        Application.DoEvents();
+
+        if (Native.DwmFlush() == 0)
+        {
+            // 合成已完成；再泵一次消息，把窗口销毁等收尾消息处理掉
+            Application.DoEvents();
+            return;
+        }
+
+        var until = Environment.TickCount64 + fallbackMs;
         while (Environment.TickCount64 < until)
         {
-            System.Windows.Forms.Application.DoEvents();
+            Application.DoEvents();
             System.Threading.Thread.Sleep(8);
         }
     }
@@ -1610,6 +1638,7 @@ public sealed class OverlaySession : IDisposable
         if (result is { } text)
         {
             DropRedo();
+            _inkRevision++;
             _strokes.Add(new Core.TextAnnotation
             {
                 Kind = Core.AnnotationKind.Text,
@@ -2175,6 +2204,7 @@ public sealed class OverlaySession : IDisposable
             if (_strokes[i] is not Core.TranslationAnnotation old) continue;
             _strokes.RemoveAt(i);
             old.ReleaseCachedResources();
+            _inkRevision++;
         }
 
         int added = 0;
@@ -2195,6 +2225,7 @@ public sealed class OverlaySession : IDisposable
                 int padY = Math.Clamp((int)Math.Round(box.Height * 0.10), 1, 3);
                 var bd = TextBackdrop.Sample(sheet, box, padX, padY);
 
+                _inkRevision++;
                 _strokes.Add(new Core.TranslationAnnotation
                 {
                     Kind = Core.AnnotationKind.Text,
@@ -2319,9 +2350,12 @@ public sealed class OverlaySession : IDisposable
             {
                 _strokes.Remove(_active);
                 _active.ReleaseCachedResources();
+                _inkRevision++;
             }
             _active = null;
             _inkActive = false;
+            // 这一笔从"草稿"变成"已提交"：缓存需要把它纳入，再重画
+            _inkRevision++;
             Redraw();
             return;
         }
@@ -2650,7 +2684,9 @@ public sealed class OverlaySession : IDisposable
     private void OnChromeChanged()
     {
         _chromeDirty = true;
-        Redraw();
+        // 控件内部的悬停/选中变化同样可能发生在钩子回调里（例如拖功能条），
+        // 走合帧投递，避免在钩子栈上同步渲染。
+        RequestRedraw();
     }
 
     /// <summary>提示条的屏幕矩形（与 OverlayForm.DrawHint 的排版一致）。</summary>
@@ -2686,6 +2722,41 @@ public sealed class OverlaySession : IDisposable
         }
 
         return new Point(x, y);
+    }
+
+    /// <summary>是否已有一帧重绘在消息队列中排队（合帧用）。</summary>
+    private bool _paintPosted;
+
+    /// <summary>
+    /// 请求一次重绘但不立即执行。
+    ///
+    /// 鼠标事件来自 WH_MOUSE_LL 钩子，回调运行在 UI 线程；直接在这里同步
+    /// 渲染会让每次鼠标移动都排队等整帧绘制 + UpdateLayeredWindow 完成，
+    /// 表现为鼠标轨迹/光标滞后，严重时钩子被系统摘链。
+    /// 这里只投递一条消息，由消息泵统一合成一帧，同一轮内的多次移动自动合并。
+    /// </summary>
+    private void RequestRedraw()
+    {
+        if (_finished) { Redraw(); return; }
+        if (_paintPosted) return;
+
+        var f = _forms.Count > 0 ? _forms[0] : null;
+        if (f == null) { Redraw(); return; }
+
+        _paintPosted = true;
+        if (!f.PostRedraw())
+        {
+            // 窗口已销毁或投递失败：直接同步画，避免画面停在旧状态
+            _paintPosted = false;
+            Redraw();
+        }
+    }
+
+    private void OnRedrawRequested()
+    {
+        _paintPosted = false;
+        if (_finished) return;
+        Redraw();
     }
 
     /// <summary>重绘：把当前状态同步到浮层并提交一帧。</summary>
@@ -2779,6 +2850,8 @@ public sealed class OverlaySession : IDisposable
             f.PillHover = _pillHover;
             f.ShadowEnabled = ShadowEnabled;
             f.Ink = _strokes;
+            f.InkRevision = _inkRevision;
+            f.ActiveInk = _active;
             f.CursorPos = _current;
             f.SnapHint = _snapHint;
             f.Dragging = _dragging;
