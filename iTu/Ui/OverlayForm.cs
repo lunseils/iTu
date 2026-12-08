@@ -161,8 +161,8 @@ public sealed class OverlayForm : Form
         PaintFrame(g, clip, full);
         g.ResetClip();
 
-        // 只把脏区像素送进 DIB：分层窗口每帧整屏拷贝 33 MB（4K）是低配机掉帧的主因
-        _buffer.Present(Handle, _surface!, PixelOrigin, clip);
+        // 像素已由 GDI+ 直接写进 DIB，这里只做一次合成提交（无 LockBits / 无拷贝）
+        _buffer.Present(Handle, PixelOrigin);
     }
 
     private void EnsureSurface()
@@ -170,10 +170,27 @@ public sealed class OverlayForm : Form
         var size = PixelSize;
         if (_surface != null && _surface.Width == size.Width && _surface.Height == size.Height) return;
 
+        // 顺序很重要：先释放引用旧 DIB 的 Bitmap/Graphics，再让 buffer 替换 DIB
         _surfaceGraphics?.Dispose();
         _surfaceGraphics = null;
         _surface?.Dispose();
-        _surface = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
+        _surface = null;
+
+        var bits = _buffer.EnsureSurface(size.Width, size.Height);
+        if (bits == IntPtr.Zero)
+        {
+            // 建 DIB 失败：退回托管位图。Present 会因没有 DIB 而跳过，
+            // 但至少不会空引用崩溃（正常环境不会走到这里）。
+            _surface = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
+        }
+        else
+        {
+            // 直接包裹 DIB 内存：GDI+ 的绘制即时写进 DIB，
+            // 提交时不再需要 LockBits + 整块拷贝。
+            _surface = new Bitmap(size.Width, size.Height, size.Width * 4,
+                PixelFormat.Format32bppPArgb, bits);
+        }
+
         _surfaceGraphics = Graphics.FromImage(_surface);
         _surfaceGraphics.Clear(Color.Transparent);
     }

@@ -106,96 +106,61 @@ internal static class LayeredSurface
         private IntPtr _bits = IntPtr.Zero;
         private int _w, _h;
 
-        public void Present(IntPtr hwnd, Bitmap bmp, Point screenPos)
-            => Present(hwnd, bmp, screenPos, Rectangle.Empty);
-
         /// <summary>
-        /// 提交一帧，仅把 <paramref name="dirtyLocal"/>（位图局部坐标）覆盖的像素拷进 DIB。
+        /// 确保 DIB 段与尺寸匹配，返回像素起始地址（行跨距 = width * 4）。
         ///
-        /// DIB 段会保留上一帧内容，所以局部更新只需拷贝脏区行段。
-        /// 全屏 4K 时整块拷贝是 33 MB/帧，拖选时按 60 次/秒计算约 2 GB/s 的内存带宽，
-        /// 低配机器（单通道内存 / 核显）会直接掉帧；改为脏区拷贝后典型下降一个数量级。
-        /// 首次建 DIB、尺寸变化或 dirty 为空时退化为整块拷贝。
+        /// 调用方用该地址构造 Bitmap，让 GDI+ 直接画进 DIB，
+        /// 从而彻底省掉每帧的 LockBits（整图 pin）与整块内存拷贝 ——
+        /// 4K 下这两项合计是 33 MB/帧量级的固定开销，低配机上是掉帧主因。
         /// </summary>
-        public void Present(IntPtr hwnd, Bitmap bmp, Point screenPos, Rectangle dirtyLocal)
+        public IntPtr EnsureSurface(int width, int height)
         {
-            if (hwnd == IntPtr.Zero || bmp.Width <= 0 || bmp.Height <= 0) return;
+            if (width <= 0 || height <= 0) return IntPtr.Zero;
 
             if (_screenDc == IntPtr.Zero) _screenDc = GetDC(IntPtr.Zero);
-            if (_screenDc == IntPtr.Zero) return;
+            if (_screenDc == IntPtr.Zero) return IntPtr.Zero;
             if (_memDc == IntPtr.Zero) _memDc = CreateCompatibleDC(_screenDc);
-            if (_memDc == IntPtr.Zero) { Log.Info("[layer] CreateCompatibleDC 失败"); return; }
+            if (_memDc == IntPtr.Zero) { Log.Info("[layer] CreateCompatibleDC 失败"); return IntPtr.Zero; }
 
-            bool needFull = _dib == IntPtr.Zero || _w != bmp.Width || _h != bmp.Height;
+            if (_dib != IntPtr.Zero && _w == width && _h == height) return _bits;
 
-            if (needFull)
+            if (_dib != IntPtr.Zero)
             {
-                if (_dib != IntPtr.Zero)
-                {
-                    if (_old != IntPtr.Zero) SelectObject(_memDc, _old);
-                    DeleteObject(_dib);
-                    _dib = IntPtr.Zero;
-                }
-
-                var header = new BITMAPINFOHEADER
-                {
-                    biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
-                    biWidth = (uint)bmp.Width,
-                    biHeight = (uint)-bmp.Height,
-                    biPlanes = 1,
-                    biBitCount = 32,
-                    biCompression = 0
-                };
-                _dib = CreateDIBSection(_screenDc, ref header, 0, out _bits, IntPtr.Zero, 0);
-                if (_dib == IntPtr.Zero || _bits == IntPtr.Zero)
-                {
-                    Log.Info($"[layer] CreateDIBSection 失败 err={Marshal.GetLastWin32Error()}");
-                    return;
-                }
-                _old = SelectObject(_memDc, _dib);
-                _w = bmp.Width;
-                _h = bmp.Height;
+                // 先把旧 DIB 从 DC 里换下来再删除；调用方必须已释放引用它的 Bitmap
+                if (_old != IntPtr.Zero) { SelectObject(_memDc, _old); _old = IntPtr.Zero; }
+                DeleteObject(_dib);
+                _dib = IntPtr.Zero;
+                _bits = IntPtr.Zero;
             }
 
-            // 新建的 DIB 内容未初始化，必须整块写入一次
-            var dstRect = needFull
-                ? new Rectangle(0, 0, bmp.Width, bmp.Height)
-                : dirtyLocal;
-            if (!needFull)
+            var header = new BITMAPINFOHEADER
             {
-                if (dstRect.IsEmpty) dstRect = new Rectangle(0, 0, bmp.Width, bmp.Height);
-                else dstRect = Rectangle.Intersect(dstRect, new Rectangle(0, 0, bmp.Width, bmp.Height));
-                if (dstRect.Width <= 0 || dstRect.Height <= 0)
-                {
-                    // 脏区完全在图外：本帧没有任何像素变化，直接复用上一帧的 DIB 提交
-                    PresentDib(hwnd, bmp.Size, screenPos);
-                    return;
-                }
+                biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
+                biWidth = (uint)width,
+                biHeight = (uint)-height,   // 负数 = 自上而下
+                biPlanes = 1,
+                biBitCount = 32,
+                biCompression = 0
+            };
+            _dib = CreateDIBSection(_screenDc, ref header, 0, out _bits, IntPtr.Zero, 0);
+            if (_dib == IntPtr.Zero || _bits == IntPtr.Zero)
+            {
+                Log.Info($"[layer] CreateDIBSection 失败 err={Marshal.GetLastWin32Error()}");
+                return IntPtr.Zero;
             }
 
-            var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height),
-                ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
-            try
-            {
-                // DIB 行跨距固定为 width*4；逐行拷贝避免 Bitmap.Stride 更大时越界
-                int row = bmp.Width * 4;
-                int bytes = dstRect.Width * 4;
-                for (int y = dstRect.Top; y < dstRect.Bottom; y++)
-                    CopyMemory(_bits + y * row + dstRect.Left * 4,
-                               data.Scan0 + y * data.Stride + dstRect.Left * 4,
-                               (IntPtr)bytes);
-            }
-            finally
-            {
-                bmp.UnlockBits(data);
-            }
-
-            PresentDib(hwnd, bmp.Size, screenPos);
+            _old = SelectObject(_memDc, _dib);
+            _w = width;
+            _h = height;
+            return _bits;
         }
 
-        private void PresentDib(IntPtr hwnd, Size size, Point screenPos)
+        /// <summary>把当前 DIB 提交给 DWM。像素已由调用方直接画进 DIB，这里不再拷贝。</summary>
+        public void Present(IntPtr hwnd, Point screenPos)
         {
-            var sz = new SIZE { cx = size.Width, cy = size.Height };
+            if (hwnd == IntPtr.Zero || _dib == IntPtr.Zero || _w <= 0 || _h <= 0) return;
+
+            var sz = new SIZE { cx = _w, cy = _h };
             var src = new POINT { x = 0, y = 0 };
             var dst = new POINT { x = screenPos.X, y = screenPos.Y };
             var blend = new BLENDFUNCTION

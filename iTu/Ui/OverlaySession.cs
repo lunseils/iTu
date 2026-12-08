@@ -517,6 +517,10 @@ public sealed class OverlaySession : IDisposable
     {
         if (_finished || _modalOpen || _forms.Count == 0) return;
 
+        // 被节流推迟的最后一帧：由这条 16ms 心跳补上，
+        // 保证鼠标停下后画面一定追平（不会停在倒数第二帧）。
+        if (_paintDeferred) RequestRedraw();
+
         // 功能条的状态提示是按时间到点消失的，借这个 16ms 心跳来收尾
         _bar.ClearStatusIfExpired();
 
@@ -2727,6 +2731,20 @@ public sealed class OverlaySession : IDisposable
     /// <summary>是否已有一帧重绘在消息队列中排队（合帧用）。</summary>
     private bool _paintPosted;
 
+    /// <summary>上一帧渲染完成的时间戳（Stopwatch tick），用于背压节流。</summary>
+    private long _lastRenderTicks;
+
+    /// <summary>单帧渲染耗时的指数滑动平均（毫秒），初始按 4 ms 估计。</summary>
+    private double _renderMsAvg = 4;
+
+    /// <summary>因节流被推迟的那一帧（停止移动后由心跳补上）。</summary>
+    private bool _paintDeferred;
+
+    private static readonly double TickToMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+    /// <summary>两帧之间的最小间隔（毫秒），随实测渲染耗时自适应。</summary>
+    private int PaintIntervalMs => Math.Clamp((int)Math.Ceiling(_renderMsAvg * 1.6), 6, 40);
+
     /// <summary>
     /// 请求一次重绘但不立即执行。
     ///
@@ -2742,6 +2760,17 @@ public sealed class OverlaySession : IDisposable
 
         var f = _forms.Count > 0 ? _forms[0] : null;
         if (f == null) { Redraw(); return; }
+
+        // 背压：UI 线程同时承担"鼠标钩子回调"与"渲染"。
+        // 低配机上单帧可能 5–20 ms，若每个鼠标移动都立刻渲染，UI 线程会被
+        // 渲染占满，钩子回调只能排队 —— 表现就是光标与画面不跟手。
+        // 按实测单帧耗时的约 1.6 倍设置最小间隔，把 CPU 让给输入处理。
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if ((now - _lastRenderTicks) * TickToMs < PaintIntervalMs)
+        {
+            _paintDeferred = true;   // 最后一帧由 16 ms 心跳补
+            return;
+        }
 
         _paintPosted = true;
         if (!f.PostRedraw())
@@ -2762,6 +2791,8 @@ public sealed class OverlaySession : IDisposable
     /// <summary>重绘：把当前状态同步到浮层并提交一帧。</summary>
     private void Redraw()
     {
+        long renderStart = System.Diagnostics.Stopwatch.GetTimestamp();
+
         // 功能条显隐只取决于"有没有选区 / 是否在拖拽"，统一在这里收敛
         SyncBarVisibility();
 
@@ -2969,6 +3000,14 @@ public sealed class OverlaySession : IDisposable
         _lastRadiusBarScreen = RadiusBarScreen;
         _lastShadowEnabled = ShadowEnabled;
         _chromeDirty = false;
+
+        // 记录本帧耗时：供背压节流估算最小帧间隔。
+        // 慢机器上单帧越久，间隔拉得越大，UI 线程才有空处理鼠标钩子回调。
+        long renderDone = System.Diagnostics.Stopwatch.GetTimestamp();
+        double frameMs = (renderDone - renderStart) * TickToMs;
+        _renderMsAvg = _renderMsAvg * 0.7 + frameMs * 0.3;
+        _lastRenderTicks = renderDone;
+        _paintDeferred = false;
     }
 
     private static Rectangle Union(Rectangle a, Rectangle b)
