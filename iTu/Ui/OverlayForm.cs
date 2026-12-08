@@ -47,6 +47,13 @@ public sealed class OverlayForm : Form
 
     /// <summary>整窗内容位图（客户区局部坐标，预乘 alpha）。</summary>
     private Bitmap? _surface;
+
+    /// <summary>
+    /// 与 <see cref="_surface"/> 绑定的 Graphics。每帧重建 Graphics 会有额外的
+    /// GDI+ 对象分配与句柄开销，高频重绘下直接复用、只在位图重建时替换。
+    /// </summary>
+    private Graphics? _surfaceGraphics;
+
     private readonly LayeredSurface.SurfaceBuffer _buffer = new();
 
     /// <summary>已压暗的整屏底图（客户区局部坐标）。</summary>
@@ -121,7 +128,8 @@ public sealed class OverlayForm : Form
     {
         if (!IsHandleCreated || PixelSize.Width <= 0 || PixelSize.Height <= 0) return;
 
-        SyncWindowMetrics();
+        // 几何只在 Prepare / WM_DPICHANGED 时同步：会话期间窗口不移动，
+        // 每帧再调 ClientToScreen + GetClientRect 是纯浪费（每帧两次 P/Invoke）。
         EnsureSurface();
         EnsureDimmed();
 
@@ -133,23 +141,27 @@ public sealed class OverlayForm : Form
             if (clip.Width <= 0 || clip.Height <= 0) return;
         }
 
-        using (var g = Graphics.FromImage(_surface!))
-        {
-            g.SetClip(clip);
-            PaintFrame(g, clip, full);
-            g.ResetClip();
-        }
+        var g = _surfaceGraphics!;
+        g.ResetClip();
+        g.SetClip(clip);
+        PaintFrame(g, clip, full);
+        g.ResetClip();
 
-        _buffer.Present(Handle, _surface!, PixelOrigin);
+        // 只把脏区像素送进 DIB：分层窗口每帧整屏拷贝 33 MB（4K）是低配机掉帧的主因
+        _buffer.Present(Handle, _surface!, PixelOrigin, clip);
     }
 
     private void EnsureSurface()
     {
         var size = PixelSize;
         if (_surface != null && _surface.Width == size.Width && _surface.Height == size.Height) return;
+
+        _surfaceGraphics?.Dispose();
+        _surfaceGraphics = null;
         _surface?.Dispose();
         _surface = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
-        using (var g = Graphics.FromImage(_surface)) g.Clear(Color.Transparent);
+        _surfaceGraphics = Graphics.FromImage(_surface);
+        _surfaceGraphics.Clear(Color.Transparent);
     }
 
     /// <summary>桌面快照（虚拟桌面坐标）。</summary>
@@ -306,6 +318,17 @@ public sealed class OverlayForm : Form
     /// <summary>底图层：压暗底图 + 选区内的清晰画面（都是 1:1 拷贝）。</summary>
     private void PaintBaseLayer(Graphics g, Rectangle r)
     {
+        var sel = ToLocal(Selection);
+        var inSel = sel.Width > 0 && sel.Height > 0 ? Rectangle.Intersect(r, sel) : Rectangle.Empty;
+
+        // 脏区完全落在选区内（拖选、画标注的常见情形）：
+        // 只拷一次清晰画面即可，省掉压暗底图的整块拷贝。
+        if (_snapshot != null && !inSel.IsEmpty && inSel == r)
+        {
+            BlitSnapshot(g, r);
+            return;
+        }
+
         if (_dimmed != null)
         {
             BlitDimmed(g, r);
@@ -319,13 +342,8 @@ public sealed class OverlayForm : Form
             g.CompositingMode = mode;
         }
 
-        var sel = ToLocal(Selection);
-        if (sel.Width > 0 && sel.Height > 0)
-        {
-            var dirty = Rectangle.Intersect(r, sel);
-            if (dirty.Width > 0 && dirty.Height > 0)
-                BlitSnapshot(g, dirty);
-        }
+        if (!inSel.IsEmpty)
+            BlitSnapshot(g, inSel);
     }
 
     // 分层窗口的内容由 Render() 提交；WinForms 的 OnPaint 不再参与绘制。
@@ -340,6 +358,9 @@ public sealed class OverlayForm : Form
         g.InterpolationMode = InterpolationMode.NearestNeighbor;
         g.PixelOffsetMode = PixelOffsetMode.Half;
         g.CompositingMode = CompositingMode.SourceCopy;
+        // Graphics 现在跨帧复用，必须把文本渲染模式显式复位，
+        // 否则上一帧尺寸标签的 ClearType 设置会残留到本帧的提示文字上。
+        g.TextRenderingHint = TextRenderingHint.SystemDefault;
 
         // 1) 底图 + 选区：单次 1:1 拷贝，且限于脏区
         PaintBaseLayer(g, clip);
@@ -379,10 +400,12 @@ public sealed class OverlayForm : Form
 
         // 4) 选区边框（在选区之上，保证清晰可见）
         if (sel.Width > 0 && sel.Height > 0)
-            DrawSelectionFrame(g, sel);
+            DrawSelectionFrame(g, sel, clip);
 
         // 4.4) 在遮罩层上直接画标注（不跳转编辑器）
-        if (Ink.Count > 0)
+        //      脏区若与选区完全不相交（例如只有胶囊悬停或提示条在重绘），
+        //      不必逐笔遍历全部标注：取消/悬停时这是每帧都发生的纯浪费。
+        if (Ink.Count > 0 && sel.Width > 0 && clip.IntersectsWith(sel))
         {
             var state = g.Save();
             g.SetClip(sel);
@@ -461,6 +484,26 @@ public sealed class OverlayForm : Form
     /// <summary>尺寸标签的固定尺寸（"1234 × 5678" 足够放下）。</summary>
     private static readonly Size SizeBadgeSize = new(96, 26);
 
+    // 尺寸标签尺寸固定，路径/画刷/格式全部复用：拖选时它每秒重绘数十次，
+    // 原先每次 new 3 个 GraphicsPath + 2 个 SolidBrush + StringFormat 纯属分配压力。
+    private static readonly GraphicsPath BadgePath = BuildBadgePath(0, 0);
+    private static readonly GraphicsPath BadgeShadowPath = BuildBadgePath(1, 2);
+    private static readonly SolidBrush BadgeShadowBrush = new(Color.FromArgb(70, 8, 12, 18));
+    private static readonly SolidBrush BadgeFillBrush = new(Color.FromArgb(235, 26, 30, 38));
+    private static readonly SolidBrush BadgeTextBrush = new(Color.White);
+    private static readonly StringFormat BadgeFormat = new()
+    {
+        Alignment = StringAlignment.Center,
+        LineAlignment = StringAlignment.Center
+    };
+
+    private static GraphicsPath BuildBadgePath(float dx, float dy) =>
+        Theme.RoundedRect(new RectangleF(dx, dy, SizeBadgeSize.Width, SizeBadgeSize.Height), 7);
+
+    /// <summary>尺寸标签文本缓存：尺寸没变就不重复做字符串插值。</summary>
+    private Size _badgeTextSize;
+    private string _badgeText = string.Empty;
+
     /// <summary>
     /// 尺寸标签位置。放大镜默认占据光标右下（+22），所以标签默认放**左下方**，
     /// 放大镜因贴边翻到左边时标签同步翻到右边，两者始终不重叠。
@@ -488,29 +531,20 @@ public sealed class OverlayForm : Form
         var local = new Point(CursorPos.X - PixelOrigin.X, CursorPos.Y - PixelOrigin.Y);
         var box = GetSizeBadgeBounds(local, PixelSize);
 
-        using var path = Theme.RoundedRect(
-            new RectangleF(box.X, box.Y, box.Width, box.Height), 7);
-
-        using (var shadow = new SolidBrush(Color.FromArgb(70, 8, 12, 18)))
+        if (size != _badgeTextSize)
         {
-            using var sp = Theme.RoundedRect(
-                new RectangleF(box.X + 1, box.Y + 2, box.Width, box.Height), 7);
-            g.FillPath(shadow, sp);
+            _badgeTextSize = size;
+            _badgeText = $"{size.Width} × {size.Height}";
         }
 
-        using (var fill = new SolidBrush(Color.FromArgb(235, 26, 30, 38)))
-            g.FillPath(fill, path);
-
-        var text = $"{size.Width} × {size.Height}";
-        using var fmt = new StringFormat
-        {
-            Alignment = StringAlignment.Center,
-            LineAlignment = StringAlignment.Center
-        };
-
+        var state = g.Save();
+        g.TranslateTransform(box.X, box.Y);
+        g.FillPath(BadgeShadowBrush, BadgeShadowPath);
+        g.FillPath(BadgeFillBrush, BadgePath);
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-        using var brush = new SolidBrush(Color.White);
-        g.DrawString(text, Theme.UiFontBold, brush, box, fmt);
+        g.DrawString(_badgeText, Theme.UiFontBold, BadgeTextBrush,
+            new RectangleF(0, 0, box.Width, box.Height), BadgeFormat);
+        g.Restore(state);
     }
 
     /// <summary>
@@ -533,22 +567,36 @@ public sealed class OverlayForm : Form
             DrawHoverTitle(g, lw);
     }
 
+    /// <summary>悬停标题的截断结果缓存：MeasureString 在循环里逐字测量，不能每帧重算。</summary>
+    private string? _fittedTitleSource;
+    private string _fittedTitle = string.Empty;
+    private SizeF _fittedTitleSize;
+    private int _fittedTitleDpi = -1;
+
     private void DrawHoverTitle(Graphics g, Rectangle lw)
     {
         var font = Theme.UiFontBold;
-
-        // 标题 + 程序名 + 尺寸可能很长：超宽就按字符截断加省略号，
-        // 否则标签会横穿整个屏幕，比窗口本身还显眼。
         const float MaxW = 560f;
-        var title = HoverTitle!;
-        if (g.MeasureString(title, font).Width > MaxW)
+        var src = HoverTitle!;
+
+        if (!string.Equals(src, _fittedTitleSource, StringComparison.Ordinal) || _fittedTitleDpi != DeviceDpi)
         {
-            while (title.Length > 4 && g.MeasureString(title + "…", font).Width > MaxW)
-                title = title[..^1];
-            title += "…";
+            var title = src;
+            // 标题 + 程序名 + 尺寸可能很长：超宽就按字符截断加省略号，
+            // 否则标签会横穿整个屏幕，比窗口本身还显眼。
+            if (g.MeasureString(title, font).Width > MaxW)
+            {
+                while (title.Length > 4 && g.MeasureString(title + "…", font).Width > MaxW)
+                    title = title[..^1];
+                title += "…";
+            }
+            _fittedTitleSource = src;
+            _fittedTitle = title;
+            _fittedTitleSize = g.MeasureString(title, font);
+            _fittedTitleDpi = DeviceDpi;
         }
 
-        var size = g.MeasureString(title, font);
+        var size = _fittedTitleSize;
         float boxW = Math.Min(size.Width + 20, ClientRectangle.Width - 4f);
         float x = Math.Clamp(lw.X, 2, Math.Max(2f, ClientRectangle.Width - boxW - 2));
         var box = new RectangleF(x, Math.Max(2, lw.Y - size.Height - 12), boxW, size.Height + 8);
@@ -566,7 +614,7 @@ public sealed class OverlayForm : Form
         }
 
         using var tb = new SolidBrush(Theme.Text);
-        g.DrawString(title, font, tb, box.X + 10, box.Y + 4);
+        g.DrawString(_fittedTitle, font, tb, box.X + 10, box.Y + 4);
     }
 
     /// <summary>圆角半径（屏幕像素），由会话同步过来，用于实时预览。</summary>
@@ -583,7 +631,7 @@ public sealed class OverlayForm : Form
     ///   · 控制点白底圆、直径 12px、描边 1.6px（旧版 9×1.5，偏小）；
     ///   · 扩拉线 18px 长、1.2px 粗、白色圆头 —— 参考图里只在边缘外侧露一小截。
     /// </summary>
-    private void DrawSelectionFrame(Graphics g, Rectangle sel)
+    private void DrawSelectionFrame(Graphics g, Rectangle sel, Rectangle clip)
     {
         var penColor = Color.FromArgb(94, 143, 246);
         const float frameWidth = 2f;
@@ -625,16 +673,21 @@ public sealed class OverlayForm : Form
         // 中间控制点两侧的"扩拉线"已按需求取消：那两根白色短线看着像控制点长了毛，
         // 需要拉边时直接拖控制点即可（命中半径 9px，比线还好点）。
 
-        DrawToolbar(g);
+        DrawToolbar(g, clip);
     }
 
-    private void DrawToolbar(Graphics g)
+    private void DrawToolbar(Graphics g, Rectangle clip)
     {
         if (RadiusBar.Width <= 8) return;
 
         var barScreen = RadiusBar;
         var bar = ToLocal(barScreen);
         if (!ClientRectangle.IntersectsWith(bar)) return;
+
+        // 圆角工具条走"2 倍超采样 + 高质量缩小"，每次重绘都要分配一张
+        // 600×80 量级的临时位图。脏区与它不相交时（例如在选区里画标注、
+        // 胶囊悬停）必须直接跳过，否则每帧都白付一次超采样。
+        if (!clip.IntersectsWith(Rectangle.Inflate(bar, 6, 6))) return;
 
         // 与主胶囊同一套平滑圆角：整体超采样 2 倍再缩小，复刻 ituk 的
         // paintSupersampled。圆角条左右两端是半径=半高的圆弧，1:1 抗锯齿
@@ -881,6 +934,8 @@ public sealed class OverlayForm : Form
         if (disposing)
         {
             DropDimmed();
+            _surfaceGraphics?.Dispose();
+            _surfaceGraphics = null;
             _surface?.Dispose();
             _surface = null;
             _buffer.Dispose();

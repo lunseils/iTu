@@ -107,6 +107,17 @@ internal static class LayeredSurface
         private int _w, _h;
 
         public void Present(IntPtr hwnd, Bitmap bmp, Point screenPos)
+            => Present(hwnd, bmp, screenPos, Rectangle.Empty);
+
+        /// <summary>
+        /// 提交一帧，仅把 <paramref name="dirtyLocal"/>（位图局部坐标）覆盖的像素拷进 DIB。
+        ///
+        /// DIB 段会保留上一帧内容，所以局部更新只需拷贝脏区行段。
+        /// 全屏 4K 时整块拷贝是 33 MB/帧，拖选时按 60 次/秒计算约 2 GB/s 的内存带宽，
+        /// 低配机器（单通道内存 / 核显）会直接掉帧；改为脏区拷贝后典型下降一个数量级。
+        /// 首次建 DIB、尺寸变化或 dirty 为空时退化为整块拷贝。
+        /// </summary>
+        public void Present(IntPtr hwnd, Bitmap bmp, Point screenPos, Rectangle dirtyLocal)
         {
             if (hwnd == IntPtr.Zero || bmp.Width <= 0 || bmp.Height <= 0) return;
 
@@ -115,7 +126,9 @@ internal static class LayeredSurface
             if (_memDc == IntPtr.Zero) _memDc = CreateCompatibleDC(_screenDc);
             if (_memDc == IntPtr.Zero) { Log.Info("[layer] CreateCompatibleDC 失败"); return; }
 
-            if (_dib == IntPtr.Zero || _w != bmp.Width || _h != bmp.Height)
+            bool needFull = _dib == IntPtr.Zero || _w != bmp.Width || _h != bmp.Height;
+
+            if (needFull)
             {
                 if (_dib != IntPtr.Zero)
                 {
@@ -144,21 +157,45 @@ internal static class LayeredSurface
                 _h = bmp.Height;
             }
 
+            // 新建的 DIB 内容未初始化，必须整块写入一次
+            var dstRect = needFull
+                ? new Rectangle(0, 0, bmp.Width, bmp.Height)
+                : dirtyLocal;
+            if (!needFull)
+            {
+                if (dstRect.IsEmpty) dstRect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+                else dstRect = Rectangle.Intersect(dstRect, new Rectangle(0, 0, bmp.Width, bmp.Height));
+                if (dstRect.Width <= 0 || dstRect.Height <= 0)
+                {
+                    // 脏区完全在图外：本帧没有任何像素变化，直接复用上一帧的 DIB 提交
+                    PresentDib(hwnd, bmp.Size, screenPos);
+                    return;
+                }
+            }
+
             var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height),
                 ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
             try
             {
                 // DIB 行跨距固定为 width*4；逐行拷贝避免 Bitmap.Stride 更大时越界
                 int row = bmp.Width * 4;
-                for (int y = 0; y < bmp.Height; y++)
-                    CopyMemory(_bits + y * row, data.Scan0 + y * data.Stride, (IntPtr)row);
+                int bytes = dstRect.Width * 4;
+                for (int y = dstRect.Top; y < dstRect.Bottom; y++)
+                    CopyMemory(_bits + y * row + dstRect.Left * 4,
+                               data.Scan0 + y * data.Stride + dstRect.Left * 4,
+                               (IntPtr)bytes);
             }
             finally
             {
                 bmp.UnlockBits(data);
             }
 
-            var size = new SIZE { cx = bmp.Width, cy = bmp.Height };
+            PresentDib(hwnd, bmp.Size, screenPos);
+        }
+
+        private void PresentDib(IntPtr hwnd, Size size, Point screenPos)
+        {
+            var sz = new SIZE { cx = size.Width, cy = size.Height };
             var src = new POINT { x = 0, y = 0 };
             var dst = new POINT { x = screenPos.X, y = screenPos.Y };
             var blend = new BLENDFUNCTION
@@ -168,7 +205,7 @@ internal static class LayeredSurface
                 SourceConstantAlpha = 255,
                 AlphaFormat = AC_SRC_ALPHA
             };
-            if (!UpdateLayeredWindow(hwnd, _screenDc, ref dst, ref size, _memDc, ref src,
+            if (!UpdateLayeredWindow(hwnd, _screenDc, ref dst, ref sz, _memDc, ref src,
                     0, ref blend, ULW_ALPHA))
                 Log.Info($"[layer] UpdateLayeredWindow 失败 err={Marshal.GetLastWin32Error()}");
         }

@@ -260,7 +260,9 @@ public sealed class OverlaySession : IDisposable
         var desktop = ScreenCapture.CaptureDesktop(_virtualBounds);
         _snapshot = desktop.Image;
         _windows = desktop.Windows;
-        _sampler = new SnapshotSampler(_snapshot);
+        // 采样器会把整屏像素复制成 byte[]（4K 下约 33 MB）。只在真正需要
+        // 放大镜取色时构造；关闭放大镜的会话不该为它付这 33 MB 分配与拷贝。
+        _sampler = _settings.ShowMagnifier ? new SnapshotSampler(_snapshot) : null;
 
         // 顶部居中的功能条：本次会话固定位置，用户可拖动
         _bar.Visible = true;
@@ -866,10 +868,10 @@ public sealed class OverlaySession : IDisposable
         }
         else
         {
-            UpdateHoverWindow();
+            UpdateHoverWindow(p);
         }
 
-        UpdateMagnifier();
+        UpdateMagnifier(p);
         UpdateCursor(p);
         Redraw();
     }
@@ -1275,7 +1277,9 @@ public sealed class OverlaySession : IDisposable
 
         _snapshot = desktop.Image;
         _windows = desktop.Windows;
-        _sampler = new SnapshotSampler(_snapshot);
+        // 采样器会把整屏像素复制成 byte[]（4K 下约 33 MB）。只在真正需要
+        // 放大镜取色时构造；关闭放大镜的会话不该为它付这 33 MB 分配与拷贝。
+        _sampler = _settings.ShowMagnifier ? new SnapshotSampler(_snapshot) : null;
         old?.Dispose();
 
         foreach (var f in _forms)
@@ -2485,7 +2489,7 @@ public sealed class OverlaySession : IDisposable
     ///
     /// 已经有选区时不再整窗高亮：那时鼠标是在调选区、画标注，再叠一层整窗框只会更乱。
     /// </summary>
-    private void UpdateHoverWindow()
+    private void UpdateHoverWindow(Point? at = null)
     {
         if (Selection.Width > 8 || _windows.Count == 0)
         {
@@ -2495,8 +2499,7 @@ public sealed class OverlaySession : IDisposable
             return;
         }
 
-        Native.GetCursorPos(out var c);
-        var pt = new Point(c.X, c.Y);
+        var pt = at ?? ReadCursorPos();
 
         WindowTarget? found = null;
         foreach (var w in _windows)
@@ -2534,7 +2537,7 @@ public sealed class OverlaySession : IDisposable
         return string.Join(" · ", parts);
     }
 
-    private void UpdateMagnifier()
+    private void UpdateMagnifier(Point? at = null)
     {
         if (_sampler == null) return;
 
@@ -2549,8 +2552,8 @@ public sealed class OverlaySession : IDisposable
             return;
         }
 
-        Native.GetCursorPos(out var c);
-        var pt = new Point(c.X, c.Y);
+        // 调用方通常已经持有最新坐标，避免每帧再查一次光标
+        var pt = at ?? ReadCursorPos();
 
         foreach (var f in _forms)
         {
@@ -2570,15 +2573,43 @@ public sealed class OverlaySession : IDisposable
             int localX = rel.X - half;
             int localY = rel.Y - half;
 
-            // 直接写像素：原来每格 new SolidBrush + FillRectangle（11×11=121 次/帧），
-            // 在高频重绘下分配压力可观。11×11 小图用 SetPixel 足够快且零分配。
-            for (int gy = 0; gy < MagnifierGrid; gy++)
-                for (int gx = 0; gx < MagnifierGrid; gx++)
-                    buf.SetPixel(gx, gy, _sampler.Sample(localX + gx, localY + gy));
+            // 一次 LockBits 直接写 11×11 像素。原先逐格 SetPixel（121 次/帧）
+            // 每次都要做格式与边界检查，在低配机器上属于每帧固定开销。
+            var data = buf.LockBits(new Rectangle(0, 0, MagnifierGrid, MagnifierGrid),
+                ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                unsafe
+                {
+                    var scan = (byte*)data.Scan0;
+                    for (int gy = 0; gy < MagnifierGrid; gy++)
+                    {
+                        var row = scan + gy * data.Stride;
+                        for (int gx = 0; gx < MagnifierGrid; gx++)
+                        {
+                            var c = _sampler.Sample(localX + gx, localY + gy);
+                            row[gx * 4 + 0] = c.B;
+                            row[gx * 4 + 1] = c.G;
+                            row[gx * 4 + 2] = c.R;
+                            row[gx * 4 + 3] = 255;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                buf.UnlockBits(data);
+            }
 
             f.MagnifierPixels = buf;
             f.PixelColor = _sampler.Sample(rel.X, rel.Y);
         }
+    }
+
+    private static Point ReadCursorPos()
+    {
+        Native.GetCursorPos(out var p);
+        return new Point(p.X, p.Y);
     }
 
     /// <summary>收起放大镜（悬停控件、选区已成、鼠标离开画面时都要清）。</summary>
@@ -2799,15 +2830,20 @@ public sealed class OverlaySession : IDisposable
 
             if (cursorChanged)
             {
-                // 首帧 _lastCursor 是哨兵值，减 PixelOrigin 会整数回绕；
-                // 此时只需失效当前光标位置。
-                if (_lastCursor.X != int.MinValue)
+                // 只有"镜片正在显示"或"正在拖选（显示尺寸标签）"时，光标移动才需要
+                // 产生脏区。否则鼠标在空白处移动会白白触发一次局部重绘。
+                if (f.MagnifierPixels != null || _dragging || _lastDragging)
                 {
-                    dirty = Union(dirty, MagnifierScreenRect(f, _lastCursor));
-                    dirty = Union(dirty, SizeBadgeScreenRect(f, _lastCursor));
+                    // 首帧 _lastCursor 是哨兵值，减 PixelOrigin 会整数回绕；
+                    // 此时只需失效当前光标位置。
+                    if (_lastCursor.X != int.MinValue)
+                    {
+                        dirty = Union(dirty, MagnifierScreenRect(f, _lastCursor));
+                        dirty = Union(dirty, SizeBadgeScreenRect(f, _lastCursor));
+                    }
+                    dirty = Union(dirty, MagnifierScreenRect(f, _current));
+                    dirty = Union(dirty, SizeBadgeScreenRect(f, _current));
                 }
-                dirty = Union(dirty, MagnifierScreenRect(f, _current));
-                dirty = Union(dirty, SizeBadgeScreenRect(f, _current));
             }
 
             if (dragEnded && _lastCursor.X != int.MinValue)
@@ -2846,8 +2882,10 @@ public sealed class OverlaySession : IDisposable
             if (!string.IsNullOrEmpty(hint))
                 dirty = Union(dirty, HintRect(hintPos, hint!));
 
-            // 分层窗口没有 OnPaint 路径：直接把脏区画进同一张位图并提交
-            f.Render(dirty.IsEmpty ? null : dirty);
+            // 分层窗口没有 OnPaint 路径：直接把脏区画进同一张位图并提交。
+            // 脏区为空说明本帧没有任何像素需要更新 —— 此时若传 null 会退化成
+            // 整窗重绘 + 全屏提交，反而比不画更慢，直接跳过。
+            if (!dirty.IsEmpty) f.Render(dirty);
         }
 
         _lastSelection = Selection;

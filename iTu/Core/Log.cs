@@ -68,6 +68,16 @@ public static class Log
     private static string Redact(string s)
     {
         if (string.IsNullOrEmpty(s)) return s;
+
+        // 绝大多数日志不含凭证字样。先做零分配的子串判断，避免每条日志
+        // 都跑两次正则 —— 截图态拖选期间日志调用频率不低，正则开销可见。
+        // 四个关键词覆盖了下面两条模式的全部分支（api_key / access_token 等）。
+        if (s.IndexOf("bearer", StringComparison.OrdinalIgnoreCase) < 0 &&
+            s.IndexOf("token", StringComparison.OrdinalIgnoreCase) < 0 &&
+            s.IndexOf("key", StringComparison.OrdinalIgnoreCase) < 0 &&
+            s.IndexOf("secret", StringComparison.OrdinalIgnoreCase) < 0)
+            return s;
+
         s = System.Text.RegularExpressions.Regex.Replace(s,
             @"(?i)(Bearer\s+)[A-Za-z0-9._\-]+", "$1***");
         s = System.Text.RegularExpressions.Regex.Replace(s,
