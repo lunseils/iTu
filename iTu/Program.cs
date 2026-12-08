@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 using iTu.Core;
 
 namespace iTu;
@@ -38,6 +39,10 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        // 先装原生崩溃捕获：托管钩子接不到 AccessViolation 一类的进程级终止，
+        // 没有它就只能看到"日志突然中断"，无法判断崩在哪个模块。
+        InstallNativeCrashLogger();
+
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -115,6 +120,141 @@ internal static class Program
             Log.Info("主循环异常: " + ex);
             ReportFatal(ex);
         }
+    }
+
+    // ---------------- 原生崩溃取证 ----------------
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct EXCEPTION_POINTERS
+    {
+        public IntPtr ExceptionRecord;
+        public IntPtr ContextRecord;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct EXCEPTION_RECORD
+    {
+        public uint ExceptionCode;
+        public uint ExceptionFlags;
+        public IntPtr ExceptionRecordPtr;
+        public IntPtr ExceptionAddress;
+        public uint NumberParameters;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 15)]
+        public IntPtr[] ExceptionInformation;
+    }
+
+    // 不能用 Pack=4：x64 下 SDK 布局为 ThreadId(0) / ExceptionPointers(8) / ClientPointers(16)，
+    // 结构体共 24 字节。Pack=4 会把指针挤到偏移 4、总长缩到 16，dbghelp 读到错位指针。
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MINIDUMP_EXCEPTION_INFORMATION
+    {
+        public uint ThreadId;
+        public IntPtr ExceptionPointers;
+        public int ClientPointers;
+    }
+
+    private delegate int ExceptionFilterDelegate(IntPtr exceptionPointers);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr SetUnhandledExceptionFilter(IntPtr filter);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool GetModuleHandleEx(uint flags, IntPtr moduleName, out IntPtr module);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetModuleFileName(IntPtr module, StringBuilder name, uint size);
+
+    [DllImport("dbghelp.dll", SetLastError = true)]
+    private static extern bool MiniDumpWriteDump(IntPtr process, uint processId, IntPtr file,
+        uint dumpType, ref MINIDUMP_EXCEPTION_INFORMATION info, IntPtr userStream, IntPtr callback);
+
+    /// <summary>必须存活到进程结束，否则委托被 GC 后 filter 指向已释放的蹦床。</summary>
+    private static ExceptionFilterDelegate? _nativeFilter;
+
+    private static void InstallNativeCrashLogger()
+    {
+        try
+        {
+            _nativeFilter = NativeCrashHandler;
+            SetUnhandledExceptionFilter(Marshal.GetFunctionPointerForDelegate(_nativeFilter));
+        }
+        catch (Exception ex)
+        {
+            Log.Info("[crash] 安装原生崩溃捕获失败（忽略）：" + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 原生崩溃回调：记录异常码、故障模块与偏移，并尝试写 minidump。
+    /// 这三项信息足以判断是 GDI+、输入法还是自绘代码越界，不必再靠日志时序推断。
+    /// </summary>
+    private static int NativeCrashHandler(IntPtr pointers)
+    {
+        try
+        {
+            var ep = Marshal.PtrToStructure<EXCEPTION_POINTERS>(pointers);
+            var rec = Marshal.PtrToStructure<EXCEPTION_RECORD>(ep.ExceptionRecord);
+
+            string module = DescribeModule(rec.ExceptionAddress);
+            string report =
+                $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] 原生崩溃{Environment.NewLine}" +
+                $"版本={AppInfo.VersionText}  pid={Environment.ProcessId}  线程={GetCurrentThreadId()}{Environment.NewLine}" +
+                $"ExceptionCode=0x{rec.ExceptionCode:X8}{Environment.NewLine}" +
+                $"ExceptionAddress=0x{rec.ExceptionAddress.ToInt64():X}{Environment.NewLine}" +
+                $"故障模块={module}{Environment.NewLine}";
+
+            string dir = Path.GetTempPath();
+            string txt = Path.Combine(dir, $"itu-crash-{Environment.ProcessId}-{Environment.TickCount64}.txt");
+            try { File.WriteAllText(txt, report); } catch { /* 崩溃态下写失败可接受 */ }
+
+            try
+            {
+                string dmp = Path.Combine(dir, $"itu-crash-{Environment.ProcessId}.dmp");
+                using var fs = new FileStream(dmp, FileMode.Create, FileAccess.Write, FileShare.None);
+                var info = new MINIDUMP_EXCEPTION_INFORMATION
+                {
+                    ThreadId = GetCurrentThreadId(),
+                    ExceptionPointers = pointers,
+                    ClientPointers = 0
+                };
+                // MiniDumpNormal(0)：只含线程栈与模块列表，体积小、足够定位崩溃点
+                MiniDumpWriteDump(GetCurrentProcess(), (uint)Environment.ProcessId,
+                    fs.SafeFileHandle.DangerousGetHandle(), 0, ref info, IntPtr.Zero, IntPtr.Zero);
+            }
+            catch { /* dbghelp 不可用时退化为纯文本记录 */ }
+
+            // 崩溃回调里绝不调用 Log.Info：它内部 lock(Gate) + 同步文件 IO，
+            // 若崩溃时另一线程持有日志锁，回调会永久阻塞，WER 与 dump 都无法完成。
+            // 文本已单独落盘，日志不是取证必需品。
+        }
+        catch
+        {
+            // 崩溃回调自身绝不能再抛
+        }
+
+        return 1;   // EXCEPTION_CONTINUE_SEARCH：保留系统默认处理（WER）
+    }
+
+    private static string DescribeModule(IntPtr address)
+    {
+        if (address == IntPtr.Zero) return "(空地址)";
+
+        const uint FromAddress = 0x00000004;
+        const uint UnchangedRefcount = 0x00000002;
+        if (!GetModuleHandleEx(FromAddress | UnchangedRefcount, address, out var module) || module == IntPtr.Zero)
+            return $"(未归属任何模块) 0x{address.ToInt64():X}";
+
+        var buf = new StringBuilder(1024);
+        uint n = GetModuleFileName(module, buf, (uint)buf.Capacity);
+        string name = n > 0 ? Path.GetFileName(buf.ToString()) : $"(hmodule 0x{module.ToInt64():X})";
+        long offset = address.ToInt64() - module.ToInt64();
+        return $"{name}+0x{offset:X}";
     }
 
     // ---------------- 单实例 ----------------

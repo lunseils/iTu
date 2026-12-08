@@ -137,6 +137,15 @@ public sealed class OverlaySession : IDisposable
     /// </summary>
     private long _inkRevision;
 
+    /// <summary>
+    /// 上一帧已提交的标注版本。移动/缩放/改样式只递增 _inkRevision 而不改笔画数量，
+    /// 必须用它把标注区域并入脏区，否则画面完全不刷新（2026-12-09 全量审查 S1）。
+    /// </summary>
+    private long _lastInkRevision;
+
+    /// <summary>上一帧参与脏区的选中元素包围盒（用于擦掉旧位置的选框与标注）。</summary>
+    private Rectangle _lastInkDirty;
+
     /// <summary>被撤销掉的笔画（"重做"取回用；新画一笔即作废）。</summary>
     private readonly List<Core.Annotation> _redo = new();
 
@@ -144,16 +153,25 @@ public sealed class OverlaySession : IDisposable
     private bool _inkActive;
 
     /// <summary>当前笔画颜色。</summary>
-    private Color _inkColor = Color.FromArgb(240, 118, 114);
+    private Color _inkColor = Color.FromArgb(255, 255, 0, 0);
 
-    /// <summary>当前笔画粗细。</summary>
+    /// <summary>画笔/马赛克/模糊的默认粗细。</summary>
     private float _inkWidth = 2.4f;
+
+    /// <summary>形状（矩形/椭圆/直线）的默认粗细。</summary>
+    private float _shapeWidth = 3f;
+
+    /// <summary>箭头的默认粗细；箭头整体大小由它推导，默认 5。</summary>
+    private float _arrowWidth = 5f;
 
     /// <summary>形状是否填充。</summary>
     private bool _inkFill;
 
-    /// <summary>文字字号。</summary>
-    private float _inkFontSize = 16f;
+    /// <summary>文字默认字号；序号的大小也以它为基准换算。</summary>
+    private float _inkFontSize = 25f;
+
+    /// <summary>字号 → 序号半径的换算系数（25 号字 ≈ 13 px 半径，与历史默认一致）。</summary>
+    private const float NumberRadiusPerFont = 0.52f;
 
     /// <summary>次级胶囊（同层手绘：子类型/粗细/填充/字号/色块）。</summary>
     private ToolFlyout? _fly;
@@ -219,6 +237,8 @@ public sealed class OverlaySession : IDisposable
         Selection = Rectangle.Empty;
         _strokes.Clear();
         _inkRevision++;
+        _lastInkRevision = _inkRevision;
+        _lastInkDirty = Rectangle.Empty;
         DropRedo();
         _active = null;
         _inkActive = false;
@@ -242,6 +262,23 @@ public sealed class OverlaySession : IDisposable
         _lastDragging = false;
         _lastShadowEnabled = false;
         _paintPosted = false;
+        _selected = null;
+        _lastSelectedAnnotation = null;
+        _movingAnnotation = false;
+        _scalingText = false;
+        _lastClickedAnnotation = null;
+        _lastAnnotationClickTick = 0;
+        _editingText = null;
+        _textEditOpenedAt = 0;
+        _textHideTicket = 0;
+        // 会话结束才真正销毁输入窗（编辑期间只 Hide 复用，避免反复重建输入法上下文）
+        try { _textEditForm?.Dispose(); } catch { /* 销毁失败不阻断收尾 */ }
+        _textEditForm = null;
+        _editingIsNew = false;
+        _editingOriginal = string.Empty;
+        _suppressTextCreateUntil = 0;
+        _lastEditingBounds = Rectangle.Empty;
+        StopCursorBlink();
         _downCount = _moveCount = _upCount = 0;
         _noInputWarned = false;
         _lastDownTick = 0;
@@ -556,9 +593,10 @@ public sealed class OverlaySession : IDisposable
         {
             OnPointerUp(pt);             // 松开：结束这一笔
         }
-        else if (_dragging)
+        else if (_dragging || _movingAnnotation || _scalingText || _barDrag || _radiusDrag)
         {
-            OnPointerUp(pt);             // 兜底：钩子没送出 Up 也能正常收尾
+            // 所有拖动态都要有 Up 兜底，否则钩子丢事件后元素/滑杆会一直粘在鼠标上。
+            OnPointerUp(pt);
         }
         else if (pt != _current)
         {
@@ -610,6 +648,263 @@ public sealed class OverlaySession : IDisposable
     }
 
 
+    /// <summary>当前选中的标注（文字元素可拖动、缩放、双击再次编辑）。</summary>
+    private Core.Annotation? _selected;
+
+    /// <summary>正在编辑文字时的不可见输入窗口。</summary>
+    private TextInputForm? _textEditForm;
+
+    /// <summary>正在编辑的文字标注（新建时已加入 _strokes，便于实时预览）。</summary>
+    private Core.TextAnnotation? _editingText;
+
+    private bool _editingIsNew;
+    private string _editingOriginal = string.Empty;
+
+    /// <summary>上一帧编辑文字的包围盒：新旧区域都要重绘，否则删字后会留下残影。</summary>
+    private Rectangle _lastEditingBounds;
+
+    /// <summary>编辑光标呼吸动画：定时器 + 相位。</summary>
+    private System.Windows.Forms.Timer? _cursorBlinkTimer;
+    private float _editingCursorPhase = 1f;
+
+    /// <summary>刚结束文字编辑后的一小段时间内忽略"点空白新建"，避免关了又开。</summary>
+    private long _suppressTextCreateUntil;
+
+    /// <summary>本次编辑开始的时间戳：用于吞掉开启瞬间同一手势的重复按下。</summary>
+    private long _textEditOpenedAt;
+
+    /// <summary>
+    /// 隐藏输入窗的"票据"：隐藏被投递到消息队列执行，若期间又重新开始编辑，
+    /// 旧票据失效，避免"刚显示又被上一轮排队的 Hide 藏起来"。
+    /// </summary>
+    private int _textHideTicket;
+
+    private Core.Annotation? _lastSelectedAnnotation;
+
+    /// <summary>正在按住拖动选中的元素。</summary>
+    private bool _movingAnnotation;
+
+    /// <summary>正在拖右下角手柄缩放文字字号。</summary>
+    private bool _scalingText;
+
+    private Point _moveLastPoint;
+    private RectangleF _scaleBounds;
+    private Grip _scaleGrip = Grip.None;
+    private Point _scaleStartPoint;
+    private float _scaleLastSx = 1f;
+    private float _scaleLastSy = 1f;
+
+    private long _lastAnnotationClickTick;
+    private Core.Annotation? _lastClickedAnnotation;
+
+    /// <summary>命中已有标注（从后往前，后画的在上）。所有工具产生的元素都可选中。</summary>
+    private Core.Annotation? HitAnnotationAt(Point p)
+    {
+        for (int i = _strokes.Count - 1; i >= 0; i--)
+        {
+            if (_strokes[i].HitTest(p)) return _strokes[i];
+        }
+        return null;
+    }
+
+    /// <summary>任意标注的屏幕包围盒（选中框与缩放手柄都按它计算）。</summary>
+    private static RectangleF AnnotationBounds(Core.Annotation a)
+    {
+        switch (a)
+        {
+            case Core.RectAnnotation r: return r.Rect;
+            case Core.EllipseAnnotation e: return e.Rect;
+            case Core.MosaicAnnotation m: return m.Rect;
+            case Core.BlurAnnotation b: return b.Rect;
+            case Core.TranslationAnnotation tr: return tr.Rect;
+            case Core.LineAnnotation l: return SegmentBounds(l.Start, l.End, l.StrokeWidth);
+            case Core.ArrowAnnotation ar: return SegmentBounds(ar.Start, ar.End, ar.StrokeWidth);
+            case Core.PenAnnotation p: return PointsBounds(p.Points, p.StrokeWidth);
+            case Core.TextAnnotation t: return t.Bounds;
+            case Core.NumberAnnotation n:
+                return new RectangleF(n.Position.X - n.Radius, n.Position.Y - n.Radius,
+                                      n.Radius * 2, n.Radius * 2);
+            default: return RectangleF.Empty;
+        }
+    }
+
+    private static RectangleF SegmentBounds(PointF a, PointF b, float stroke)
+    {
+        float pad = Math.Max(2f, stroke);
+        return RectangleF.FromLTRB(
+            MathF.Min(a.X, b.X) - pad, MathF.Min(a.Y, b.Y) - pad,
+            MathF.Max(a.X, b.X) + pad, MathF.Max(a.Y, b.Y) + pad);
+    }
+
+    private static RectangleF PointsBounds(List<PointF> pts, float stroke)
+    {
+        if (pts.Count == 0) return RectangleF.Empty;
+
+        float minX = float.MaxValue, minY = float.MaxValue;
+        float maxX = float.MinValue, maxY = float.MinValue;
+        foreach (var p in pts)
+        {
+            if (p.X < minX) minX = p.X;
+            if (p.Y < minY) minY = p.Y;
+            if (p.X > maxX) maxX = p.X;
+            if (p.Y > maxY) maxY = p.Y;
+        }
+
+        float pad = Math.Max(2f, stroke);
+        return RectangleF.FromLTRB(minX - pad, minY - pad, maxX + pad, maxY + pad);
+    }
+
+    /// <summary>
+    /// 把标注几何限制在虚拟桌面附近。
+    ///
+    /// 缩放手柄贴到锚点时，累计比例可能把坐标推到几十万像素；
+    /// GDI+ 在这种极端坐标下绘制会直接触发非托管崩溃（进程静默退出）。
+    /// </summary>
+    private void ClampInkGeometry(Core.Annotation a)
+    {
+        const float pad = 4000f;
+        float l = _virtualBounds.Left - pad, t = _virtualBounds.Top - pad;
+        float r = _virtualBounds.Right + pad, b = _virtualBounds.Bottom + pad;
+
+        PointF ClampPt(PointF pt) => new(Math.Clamp(pt.X, l, r), Math.Clamp(pt.Y, t, b));
+
+        RectangleF ClampRc(RectangleF rf) => new(
+            Math.Clamp(rf.X, l, r),
+            Math.Clamp(rf.Y, t, b),
+            Math.Clamp(rf.Width, 4f, _virtualBounds.Width + pad * 2),
+            Math.Clamp(rf.Height, 4f, _virtualBounds.Height + pad * 2));
+
+        switch (a)
+        {
+            case Core.TextAnnotation tx: tx.Position = ClampPt(tx.Position); break;
+            case Core.NumberAnnotation n: n.Position = ClampPt(n.Position); break;
+            case Core.RectAnnotation rc: rc.Rect = ClampRc(rc.Rect); break;
+            case Core.EllipseAnnotation el: el.Rect = ClampRc(el.Rect); break;
+            case Core.MosaicAnnotation mo: mo.Rect = ClampRc(mo.Rect); break;
+            case Core.BlurAnnotation bl: bl.Rect = ClampRc(bl.Rect); break;
+            case Core.TranslationAnnotation tr: tr.Rect = ClampRc(tr.Rect); break;
+            case Core.LineAnnotation ln:
+                ln.Start = ClampPt(ln.Start);
+                ln.End = ClampPt(ln.End);
+                break;
+            case Core.ArrowAnnotation ar:
+                ar.Start = ClampPt(ar.Start);
+                ar.End = ClampPt(ar.End);
+                break;
+            case Core.PenAnnotation pn:
+                for (int i = 0; i < pn.Points.Count; i++) pn.Points[i] = ClampPt(pn.Points[i]);
+                break;
+        }
+    }
+
+    /// <summary>按 grip 拖动后的新包围盒（最小 6×6，不允许翻转）。</summary>
+    private static RectangleF ResizeSelection(RectangleF start, Point from, Point to, Grip grip)
+    {
+        float dx = to.X - from.X, dy = to.Y - from.Y;
+        float l = start.Left, t = start.Top, r = start.Right, b = start.Bottom;
+
+        switch (grip)
+        {
+            case Grip.L: l += dx; break;
+            case Grip.R: r += dx; break;
+            case Grip.T: t += dy; break;
+            case Grip.B: b += dy; break;
+            case Grip.TL: l += dx; t += dy; break;
+            case Grip.TR: r += dx; t += dy; break;
+            case Grip.BL: l += dx; b += dy; break;
+            case Grip.BR: r += dx; b += dy; break;
+        }
+
+        if (r - l < 6f)
+        {
+            if (grip is Grip.L or Grip.TL or Grip.BL) l = r - 6f; else r = l + 6f;
+        }
+        if (b - t < 6f)
+        {
+            if (grip is Grip.T or Grip.TL or Grip.TR) t = b - 6f; else b = t + 6f;
+        }
+
+        return RectangleF.FromLTRB(l, t, r, b);
+    }
+
+    /// <summary>grip 对应的固定锚点：拖动的对角（或对边）保持不动。</summary>
+    private static PointF ScaleAnchor(RectangleF start, Grip grip) => grip switch
+    {
+        Grip.TL => new PointF(start.Right, start.Bottom),
+        Grip.TR => new PointF(start.Left, start.Bottom),
+        Grip.BL => new PointF(start.Right, start.Top),
+        Grip.BR => new PointF(start.Left, start.Top),
+        Grip.T => new PointF(start.Left, start.Bottom),
+        Grip.B => new PointF(start.Left, start.Top),
+        Grip.L => new PointF(start.Right, start.Top),
+        Grip.R => new PointF(start.Left, start.Top),
+        _ => new PointF(start.Left, start.Top)
+    };
+
+    /// <summary>把标注几何按 (sx, sy) 以 (ax, ay) 为锚点缩放（支持非等比）。</summary>
+    private static void ScaleAnnotation(Core.Annotation a, float ax, float ay, float sx, float sy)
+    {
+        if (Math.Abs(sx - 1f) < 0.0001f && Math.Abs(sy - 1f) < 0.0001f) return;
+
+        switch (a)
+        {
+            case Core.RectAnnotation r: r.Rect = ScaleRect(r.Rect, ax, ay, sx, sy); break;
+            case Core.EllipseAnnotation e: e.Rect = ScaleRect(e.Rect, ax, ay, sx, sy); break;
+            case Core.MosaicAnnotation m: m.Rect = ScaleRect(m.Rect, ax, ay, sx, sy); break;
+            case Core.BlurAnnotation b: b.Rect = ScaleRect(b.Rect, ax, ay, sx, sy); break;
+            case Core.TranslationAnnotation tr:
+                // 译文的绘制以 SamplePatch（铺底/字号/位置）为准，Rect 只管命中。
+                // 两者必须同比缩放，否则选中框变大而译文纹丝不动（2026-12-09 S3）。
+                tr.Rect = ScaleRect(tr.Rect, ax, ay, sx, sy);
+                if (tr.SamplePatch.Width > 0 && tr.SamplePatch.Height > 0)
+                {
+                    tr.SamplePatch = Rectangle.Round(ScaleRect(
+                        new RectangleF(tr.SamplePatch.X, tr.SamplePatch.Y,
+                                       tr.SamplePatch.Width, tr.SamplePatch.Height),
+                        ax, ay, sx, sy));
+                }
+                tr.InkHeight = Math.Max(1, (int)Math.Round(tr.InkHeight * ((sx + sy) / 2f)));
+                tr.ReleaseCachedResources();   // 清掉按旧尺寸缓存的字体/铺底，并重置目标字号
+                break;
+            case Core.LineAnnotation l:
+                l.Start = ScalePoint(l.Start, ax, ay, sx, sy);
+                l.End = ScalePoint(l.End, ax, ay, sx, sy);
+                break;
+            case Core.ArrowAnnotation ar:
+                ar.Start = ScalePoint(ar.Start, ax, ay, sx, sy);
+                ar.End = ScalePoint(ar.End, ax, ay, sx, sy);
+                break;
+            case Core.PenAnnotation p:
+                for (int i = 0; i < p.Points.Count; i++)
+                    p.Points[i] = ScalePoint(p.Points[i], ax, ay, sx, sy);
+                break;
+            case Core.TextAnnotation t:
+                t.Position = ScalePoint(t.Position, ax, ay, sx, sy);
+                t.FontSize = Math.Clamp(t.FontSize * ((sx + sy) / 2f), 8f, 300f);
+                break;
+            case Core.NumberAnnotation n:
+                n.Position = ScalePoint(n.Position, ax, ay, sx, sy);
+                n.Radius = Math.Clamp(n.Radius * ((sx + sy) / 2f), 6f, 120f);
+                break;
+        }
+    }
+
+    private static RectangleF ScaleRect(RectangleF r, float ax, float ay, float sx, float sy) => new(
+        ax + (r.X - ax) * sx,
+        ay + (r.Y - ay) * sy,
+        r.Width * sx,
+        r.Height * sy);
+
+    private static PointF ScalePoint(PointF p, float ax, float ay, float sx, float sy) => new(
+        ax + (p.X - ax) * sx,
+        ay + (p.Y - ay) * sy);
+
+    private static float Dist(Point a, PointF b)
+    {
+        float dx = a.X - b.X, dy = a.Y - b.Y;
+        return MathF.Sqrt(dx * dx + dy * dy);
+    }
+
     /// <summary>本次物理按下是否已被状态机消费；防止轮询通道在按住期间重复触发同一点击。</summary>
     private bool _downConsumed;
 
@@ -629,6 +924,26 @@ public sealed class OverlaySession : IDisposable
         long now = Environment.TickCount64;
         if (now - _lastDownTick < 120) return;
         _lastDownTick = now;
+
+        // 正在编辑文字时点击画布：先结束编辑。
+        // 点在正在编辑的文字上时只结束编辑（不顺势把它拖走）；
+        // 点其它位置则让本次点击继续生效（点工具/点元素都能立刻响应）。
+        if (_editingText != null)
+        {
+            // 刚点开编辑的 120ms 内，把同一手势的重复投递直接吞掉：
+            // 否则会出现"输入框刚显示就被自己确认成空文本"的抖动（日志里表现为
+            // 开始后 100ms 即 cancel=false 长度=0），紧接着再次点开就进入崩溃高发路径。
+            if (now - _textEditOpenedAt < 120) return;
+
+            var editingHit = Rectangle.Round(AnnotationBounds(_editingText));
+            editingHit.Inflate(6, 6);
+            bool onEditingText = editingHit.Contains(p);
+
+            CommitTextEdit(false);
+            _suppressTextCreateUntil = now + 260;
+
+            if (onEditingText) return;
+        }
         _downConsumed = true;
 
         _radiusDrag = false;
@@ -724,9 +1039,76 @@ public sealed class OverlaySession : IDisposable
             return;   // 胶囊空白处：吞掉
         }
 
-        // 文字工具：点击弹输入框，输入完成后创建文字标注
+        // 选中已有元素（未选工具或文字工具时）：
+        //   右下角手柄 → 缩放字号；双击 → 再次就地编辑；单击 → 选中并拖动。
+        // 点空白只清空选中、不吞事件，后续仍按原逻辑处理选区拖动/新建文字。
+        // 任意工具状态下都先尝试选中已有元素：
+        //   手柄 → 缩放；元素体 → 选中并拖动；都没命中 → 继续按当前工具绘制。
+        // 这样"用矩形/箭头画完一个元素"后，无需先取消工具就能点选它调整。
+        {
+            // 手柄：任意已选中元素都支持 8 个控制点缩放（4 角 + 4 边中点）
+            // 编辑中不判手柄：空文本/刚创建的元素包围盒极小，8 个点会挤在一起
+            if (_editingText == null && _selected != null)
+            {
+                var sb = Rectangle.Round(AnnotationBounds(_selected));
+                if (!sb.IsEmpty && sb.Width >= 12 && sb.Height >= 12)
+                {
+                    var g = GripAt(sb, p);
+                    if (g is not Grip.None and not Grip.Move)
+                    {
+                        _scalingText = true;
+                        _scaleGrip = g;
+                        _scaleBounds = AnnotationBounds(_selected);
+                        _scaleStartPoint = p;
+                        _scaleLastSx = 1f;
+                        _scaleLastSy = 1f;
+                        _dragging = false;
+                        _grip = Grip.None;
+                        return;
+                    }
+                }
+            }
+
+            var hitAnn = HitAnnotationAt(p);
+            if (hitAnn != null)
+            {
+                long clickNow = Environment.TickCount64;
+                bool doubleClick = ReferenceEquals(hitAnn, _lastClickedAnnotation)
+                                   && clickNow - _lastAnnotationClickTick < 420;
+
+                _lastClickedAnnotation = hitAnn;
+                _lastAnnotationClickTick = clickNow;
+
+                // 双击只对文字有"再次编辑"语义；其他类型保持选中
+                if (doubleClick && hitAnn is Core.TextAnnotation dbl)
+                {
+                    _selected = dbl;
+                    BeginTextInput(new Point((int)dbl.Position.X, (int)dbl.Position.Y), dbl);
+                    return;
+                }
+
+                _selected = hitAnn;
+                _movingAnnotation = true;
+                _dragging = false;
+                _grip = Grip.None;
+                _moveLastPoint = p;
+                Redraw();
+                return;
+            }
+
+            if (_selected != null)
+            {
+                _selected = null;
+                Redraw();
+                // 不 return：继续按当前工具/选区逻辑处理这次按下
+            }
+        }
+
+        // 文字工具：点击选区内空白处 → 就地编辑新建
         if (Tool == Core.AnnotationKind.Text && Selection.Contains(p))
         {
+            // 刚刚结束编辑的那一次点击不要立刻又开一个新文字
+            if (Environment.TickCount64 < _suppressTextCreateUntil) return;
             BeginTextInput(p);
             return;
         }
@@ -839,6 +1221,47 @@ public sealed class OverlaySession : IDisposable
         }
         if (_flyVisible && _fly != null && _fly.HintText != null) { _fly.PointerLeave(); RequestRedraw(); }
 
+        // 拖动选中的元素（任意类型）：按增量平移几何，边界不夹取
+        if (_movingAnnotation && _selected is { } moving)
+        {
+            int dx = p.X - _moveLastPoint.X;
+            int dy = p.Y - _moveLastPoint.Y;
+            if (dx != 0 || dy != 0)
+            {
+                _moveLastPoint = p;
+                ShiftBy(moving, dx, dy);
+                ClampInkGeometry(moving);
+                _inkRevision++;
+            }
+            UpdateCursor(p);
+            RequestRedraw();
+            return;
+        }
+
+        // 拖 8 个控制点之一：按拖动的边/角调整包围盒，再据此对几何做（可非等比）缩放
+        if (_scalingText && _selected is { } scaling)
+        {
+            var nb = ResizeSelection(_scaleBounds, _scaleStartPoint, p, _scaleGrip);
+            // 比例钳制：手柄贴近锚点时比值会爆掉，几何一旦飞到几十万像素，GDI+ 绘制会直接崩
+            float sx = Math.Clamp(nb.Width / Math.Max(1f, _scaleBounds.Width), 0.05f, 20f);
+            float sy = Math.Clamp(nb.Height / Math.Max(1f, _scaleBounds.Height), 0.05f, 20f);
+
+            // 用增量比例逐步逼近，避免几何被反复整体重算带来的累积误差
+            float dx = sx / _scaleLastSx;
+            float dy = sy / _scaleLastSy;
+            _scaleLastSx = sx;
+            _scaleLastSy = sy;
+
+            var anchor = ScaleAnchor(_scaleBounds, _scaleGrip);
+            ScaleAnnotation(scaling, anchor.X, anchor.Y, dx, dy);
+            ClampInkGeometry(scaling);
+
+            UpdateCursor(p);
+            _inkRevision++;
+            RequestRedraw();
+            return;
+        }
+
         if (_active != null)
         {
             ExtendStroke(_active, _inkStart, p);
@@ -912,6 +1335,27 @@ public sealed class OverlaySession : IDisposable
 
     private (Cursor Cursor, string Name) ComputeCursor(Point p)
     {
+        // 选中的元素：8 个控制点上是对应方向的光标，元素体上是移动光标（编辑中不显示）
+        if (_editingText == null && _selected is { } sel)
+        {
+            var sb = Rectangle.Round(AnnotationBounds(sel));
+            if (!sb.IsEmpty)
+            {
+                var g = GripAt(sb, p);
+                Cursor? cur = g switch
+                {
+                    Grip.TL or Grip.BR => Cursors.SizeNWSE,
+                    Grip.TR or Grip.BL => Cursors.SizeNESW,
+                    Grip.T or Grip.B => Cursors.SizeNS,
+                    Grip.L or Grip.R => Cursors.SizeWE,
+                    _ => null
+                };
+                if (cur != null) return (cur, "ink-scale");
+            }
+            if (sel.HitTest(p))
+                return (Cursors.SizeAll, "ink-move");
+        }
+
         // 未编辑（未选工具）时，脏区的 8 个把手按"拖动方向/调整尺寸"显示对应光标：
         //   四边中点 → 水平/垂直调整；四角 → 对角缩放；框内 → 整体移动。
         // 拖拽缩放过程中用已锁定的 _grip，避免把手随鼠标移动后命中漂移。
@@ -1329,6 +1773,19 @@ public sealed class OverlaySession : IDisposable
 
     private void OnPillActionClicked(PillAction action)
     {
+        // 文字编辑中点的胶囊动作：
+        //   · 「取消」= 退出这次输入（回退），不是放弃整张截图；
+        //   · 其它动作（保存/撤销…）先把编辑确认掉，再执行原动作。
+        if (_editingText != null)
+        {
+            if (action is PillAction.Close)
+            {
+                CommitTextEdit(true);
+                return;
+            }
+            CommitTextEdit(false);
+        }
+
         switch (action)
         {
             case PillAction.Close:
@@ -1351,6 +1808,10 @@ public sealed class OverlaySession : IDisposable
                     var last = _strokes[^1];
                     _strokes.RemoveAt(_strokes.Count - 1);
                     _redo.Add(last);
+                    // 撤销的对象可能正处于选中态：不清掉会留下幽灵选框，
+                    // 且后续拖动手柄/改样式会作用到已不在画面上的对象（2026-12-09 H4）。
+                    if (ReferenceEquals(_selected, last)) _selected = null;
+                    if (ReferenceEquals(_editingText, last)) CommitTextEdit(true);
                     _inkRevision++;
                 }
                 Redraw();
@@ -1467,15 +1928,17 @@ public sealed class OverlaySession : IDisposable
     /// <summary>保存瞬间从活屏抓取选区；失败返回 null。</summary>
     private static Bitmap? GrabLive(Rectangle screenRect)
     {
+        Bitmap? bmp = null;
         try
         {
-            var bmp = new Bitmap(screenRect.Width, screenRect.Height, PixelFormat.Format32bppArgb);
+            bmp = new Bitmap(screenRect.Width, screenRect.Height, PixelFormat.Format32bppArgb);
             using var g = Graphics.FromImage(bmp);
             g.CopyFromScreen(screenRect.Left, screenRect.Top, 0, 0, bmp.Size, CopyPixelOperation.SourceCopy);
             return bmp;
         }
         catch (Exception ex)
         {
+            bmp?.Dispose();   // 锁屏/RDP 切换导致抓屏失败时不能留下大位图
             Log.Info("[overlay] 实时抓屏失败，退回快照: " + ex.Message);
             return null;
         }
@@ -1540,13 +2003,26 @@ public sealed class OverlaySession : IDisposable
     /// <summary>建立一笔新标注（用 Annotation 类族，完整支持全部类型）。</summary>
     private Core.Annotation? NewStroke(Core.AnnotationKind tool, PointF p)
     {
-        var draft = Ui.OverlayInk.New(tool, _inkColor, _inkWidth, _inkFill, _snapshot);
+        // 形状、箭头、画笔各有独立默认粗细，互不影响
+        float width = tool switch
+        {
+            Core.AnnotationKind.Arrow => _arrowWidth,
+            Core.AnnotationKind.Rectangle or Core.AnnotationKind.Ellipse or Core.AnnotationKind.Line => _shapeWidth,
+            _ => _inkWidth
+        };
+
+        var draft = Ui.OverlayInk.New(tool, _inkColor, width, _inkFill, _snapshot);
         if (draft == null) return null;
 
         switch (draft)
         {
             case Core.PenAnnotation pen: pen.Points.Add(p); break;
-            case Core.NumberAnnotation num: num.Position = p; num.Index = _strokes.Count(x => x is Core.NumberAnnotation) + 1; break;
+            case Core.NumberAnnotation num:
+                num.Position = p;
+                num.Index = _strokes.Count(x => x is Core.NumberAnnotation) + 1;
+                // 序号大小跟随"大小"滑杆（以字号为基准），否则滑杆对序号完全无效
+                num.Radius = Math.Clamp(_inkFontSize * NumberRadiusPerFont, 6f, 120f);
+                break;
             case Core.TextAnnotation txt: txt.Position = p; txt.FontSize = _inkFontSize; break;
             case Core.MosaicAnnotation mosaic: mosaic.SourceOrigin = _virtualBounds.Location; break;
             case Core.BlurAnnotation blur: blur.SourceOrigin = _virtualBounds.Location; break;
@@ -1590,77 +2066,237 @@ public sealed class OverlaySession : IDisposable
         Radius = Math.Min(Radius, Math.Min(rr - l, b - t) / 2);
         return Rectangle.FromLTRB(l, t, rr, b);
     }
-    /// <summary>文字标签：弹输入框，完成后写入标注。</summary>
-    private void BeginTextInput(Point p)
+    /// <summary>
+    /// 文字标注：就地编辑。
+    ///
+    /// 画布负责绘制文字与光标，另有一个**完全不可见**的小窗口只接收键盘/输入法，
+    /// 因此既没有底色块，也不会挡住画布操作；窗口非模态，点画布任意位置即可结束编辑。
+    /// <paramref name="existing"/> 为空表示新建；非空表示修改已有文字。
+    /// </summary>
+    private void BeginTextInput(Point p, Core.TextAnnotation? existing = null)
     {
-        // 本方法运行在全局低级鼠标钩子回调栈上。与自定义颜色框同理：
-        // 直接 ShowDialog 会开嵌套消息泵，钩子同线程重入，输入框上的点击会被
-        // 浮层当成选区/标注操作。复用同一套防护：封输入 + 投递到浮层消息队列。
-        var owner = _forms.FirstOrDefault();
-        if (owner == null || _modalOpen) return;
+        if (_editingText != null || _forms.Count == 0) return;
 
-        _modalOpen = true;
         _dragging = false;
         _grip = Grip.None;
         _radiusDrag = false;
         _inkActive = false;
         _active = null;
-        _downConsumed = false;
+        // 不要在这里复位 _downConsumed：本方法由同一次按下触发，而 16ms 轮询通道
+        // 见到 false 会在 120ms 宽限期后重复投递 Down，把刚打开的编辑器立即确认掉。
+        // 消费标记只由 OnPointerUp / Run 复位。
+        _movingAnnotation = false;
+        _scalingText = false;
 
-        var pos = new PointF(p.X, p.Y);
+        Core.TextAnnotation ann;
+        if (existing != null)
+        {
+            ann = existing;
+            _editingIsNew = false;
+            _editingOriginal = existing.Text;
+        }
+        else
+        {
+            // 新建时先落到画布上（空文本），这样输入过程就能实时预览
+            ann = new Core.TextAnnotation
+            {
+                Kind = Core.AnnotationKind.Text,
+                Position = new PointF(p.X, p.Y),
+                Text = string.Empty,
+                Stroke = _inkColor,
+                FontSize = _inkFontSize
+            };
+            DropRedo();
+            _strokes.Add(ann);
+            _inkRevision++;
+            _editingIsNew = true;
+            _editingOriginal = string.Empty;
+        }
+
+        _editingText = ann;
+        _selected = ann;
+
+        var form = _forms[0];
         try
         {
-            owner.BeginInvoke(new Action(() => RunTextInput(owner, pos)));
+            form.BeginInvoke(new Action(() => OpenTextEditor(ann)));
         }
         catch (Exception ex)
         {
-            Log.Info("[overlay] 文字输入框投递失败: " + ex.Message);
-            _modalOpen = false;
+            Log.Info("[overlay] 文字编辑入口投递失败: " + ex.Message);
+            _editingText = null;
+            if (_editingIsNew) { _strokes.Remove(ann); _selected = null; }
+        }
+
+        // 本方法运行在钩子回调栈上：只投递重绘，不做整窗渲染
+        RequestRedraw();
+    }
+
+    /// <summary>创建不可见的输入窗口并开始接收键盘（在浮层消息队列里执行）。</summary>
+    private void OpenTextEditor(Core.TextAnnotation ann)
+    {
+        if (!ReferenceEquals(_editingText, ann)) return;
+
+        try
+        {
+            // 复用同一个输入窗：反复 new/Dispose 会让输入法上下文被反复销毁重建，
+            // 在"点开—取消—再点开"的快节奏下会触发非托管崩溃。
+            var input = _textEditForm ??= CreateTextEditor();
+
+            _textHideTicket++;   // 作废上一轮排队的隐藏请求
+
+            // 先换回调再 Reset：Reset 里 _box.Text = initial 会同步触发 TextEdited，
+            // 顺序颠倒时执行的是上一轮的闭包（2026-12-09 M22）。
+            input.SetHandlers(
+                text =>
+                {
+                    if (!ReferenceEquals(_editingText, ann)) return;
+                    ann.Text = text;
+
+                    // 不递增 _inkRevision：每敲一个字符就重建"已提交笔画"的位图缓存
+                    // 会让输入明显发滞。编辑中的文字作为 ActiveInk 单独绘制，
+                    // 缓存内容保持不变，只有它自己的新旧区域需要重绘。
+                    RequestRedraw();
+                },
+                () => CommitTextEdit(false),
+                () => CommitTextEdit(true));
+
+            // 回调已换新，此时赋值不会误触上一轮编辑的闭包
+            input.Reset(new Point((int)ann.Position.X, (int)ann.Position.Y), ann.FontSize, ann.Text);
+
+            _textEditOpenedAt = Environment.TickCount64;
+            input.BeginInput();
+            StartCursorBlink();
+            Log.Info($"[text] 就地编辑开始 pos={ann.Position} 新建={_editingIsNew}");
+        }
+        catch (Exception ex)
+        {
+            Log.Info("[overlay] 文字编辑入口失败: " + ex.Message);
+            CommitTextEdit(true);
         }
     }
 
-    /// <summary>在浮层消息队列里弹出文字输入框（不在钩子回调栈上）。</summary>
-    private void RunTextInput(Form owner, PointF pos)
+    /// <summary>整场会话复用同一个输入窗；关闭时只清引用，不提交（提交只由明确的用户动作驱动）。</summary>
+    private TextInputForm CreateTextEditor()
     {
-        string? result = null;
-        try
+        var input = new TextInputForm();
+        input.FormClosed += (_, _) =>
         {
-            using var input = new TextInputForm(new Point((int)pos.X, (int)pos.Y), _inkColor, _inkFontSize);
-            input.ShowDialog(owner);
-            result = input.Result;
-        }
-        catch (Exception ex)
+            // 外部关闭窗口时只断开引用，不动编辑状态：
+            // 以前这里会自动提交，导致"窗口刚显示就被判定为空确认"的状态抖动。
+            if (ReferenceEquals(_textEditForm, input)) _textEditForm = null;
+        };
+        return input;
+    }
+
+    /// <summary>编辑光标呼吸：50ms 一帧、1.2 秒一个周期（余弦平滑，无跳变）。</summary>
+    private void StartCursorBlink()
+    {
+        if (_cursorBlinkTimer == null)
         {
-            Log.Info("[overlay] 文字输入框失败: " + ex.Message);
-        }
-        finally
-        {
-            // 丢弃模态期间积压的鼠标事件，重置光标基准与时间戳，避免残留被当成新拖拽。
-            ResetAfterModal();
+            _cursorBlinkTimer = new System.Windows.Forms.Timer { Interval = 50 };
+            _cursorBlinkTimer.Tick += (_, _) =>
+            {
+                if (_editingText == null) { _cursorBlinkTimer?.Stop(); return; }
+                double t = Environment.TickCount64 % 1200 / 1200.0;
+                _editingCursorPhase = (float)((1 - Math.Cos(t * Math.PI * 2)) / 2);
+                RequestRedraw();
+            };
         }
 
-        if (result is { } text)
+        _editingCursorPhase = 1f;
+        _cursorBlinkTimer.Start();
+    }
+
+    private void StopCursorBlink()
+    {
+        _cursorBlinkTimer?.Stop();
+        _editingCursorPhase = 1f;
+    }
+
+    /// <summary>结束文字编辑：cancel=true 撤销本次输入，否则确认。</summary>
+    private void CommitTextEdit(bool cancel)
+    {
+        var ann = _editingText;
+        if (ann == null) return;
+
+        StopCursorBlink();
+
+        var input = _textEditForm;
+        _editingText = null;
+        _textEditOpenedAt = 0;
+
+        try
         {
-            DropRedo();
-            _inkRevision++;
-            _strokes.Add(new Core.TextAnnotation
+            // 只隐藏，不销毁：保留输入法上下文供下次复用。
+            // 且必须投递到消息队列再隐藏——本方法可能运行在全局低级鼠标钩子
+            // 回调栈上（点击画布结束编辑），在那里改窗口可见性会拖长钩子回调，
+            // 严重时被系统摘链或引发 IME 状态不一致。
+            if (input != null)
             {
-                Kind = Core.AnnotationKind.Text,
-                Position = pos,
-                Text = text,
-                Stroke = _inkColor,
-                FontSize = _inkFontSize
-            });
-            Redraw();
+                int ticket = ++_textHideTicket;
+                var owner = _forms.Count > 0 ? _forms[0] : null;
+                if (owner != null)
+                    owner.BeginInvoke(new Action(() =>
+                    {
+                        if (ticket != _textHideTicket) return;   // 期间已重新开始编辑，放弃这次隐藏
+                        try { input.Hide(); } catch { }
+                    }));
+                else
+                    input.Hide();
+            }
         }
+        catch
+        {
+            // 隐藏失败不影响状态收尾
+        }
+
+        bool isNew = _editingIsNew;
+        string original = _editingOriginal;
+        _editingIsNew = false;
+        _editingOriginal = string.Empty;
+
+        if (cancel)
+        {
+            if (isNew)
+            {
+                _strokes.Remove(ann);
+                ann.ReleaseCachedResources();
+                if (ReferenceEquals(_selected, ann)) _selected = null;
+            }
+            else
+            {
+                ann.Text = original;
+            }
+        }
+        else if (isNew && string.IsNullOrEmpty(ann.Text))
+        {
+            // 没输入任何内容就确认：不留下空元素（同时释放它已缓存的字体，避免泄漏）
+            _strokes.Remove(ann);
+            ann.ReleaseCachedResources();
+            if (ReferenceEquals(_selected, ann)) _selected = null;
+        }
+        else
+        {
+            _selected = ann;
+        }
+
+        _inkRevision++;
+        // 同上：可能处在钩子回调栈（点画布结束编辑），交给消息泵合成一帧
+        RequestRedraw();
+        Log.Info($"[text] 就地编辑结束 cancel={cancel} 长度={ann.Text.Length}");
     }
 
     /// <summary>切到某标注工具（同步更新次级胶囊高亮）。</summary>
     private void SetTool(Core.AnnotationKind kind)
     {
         Tool = kind;
+        // 不清除 _selected：用户选中对象后打开工具弹层多半是为了改颜色/粗细，
+        // 清掉选中会让这些调整落到"下一个元素"的默认值上。
+        // 真正要画新元素时，按下空白处会在命中失败的分支里自动取消选中。
         Log.Info($"[tool] active={kind}");   // 真机脚本据此断言"点了哪个工具"
-        Redraw();
+        // 本方法可能运行在 WH_MOUSE_LL 回调栈上（点胶囊工具格），只投递不渲染。
+        RequestRedraw();
     }
 
     /// <summary>弹出/收起次级胶囊（ToolFlyout）。</summary>
@@ -1679,6 +2315,13 @@ public sealed class OverlaySession : IDisposable
 
         _fly ??= CreateFlyout();
 
+        // 文字/序号弹层显示"当前生效的大小"：已选中元素时按其自身尺寸反推，
+        // 否则滑杆会停在旧默认值上，用户一拖就跳变。
+        int textSize = (int)Math.Round(
+            _selected is Core.NumberAnnotation selNum ? selNum.Radius / NumberRadiusPerFont
+            : _selected is Core.TextAnnotation selTxt ? selTxt.FontSize
+            : _inkFontSize);
+
         switch (owner)
         {
             case PillAction.Shape:
@@ -1690,12 +2333,12 @@ public sealed class OverlaySession : IDisposable
                         new ToolFlyout.ToolButton(Core.AnnotationKind.Line, IconKind.Line),
                     },
                     kind, showFill: true, _inkFill,
-                    "粗细", 1, 24, (int)Math.Round(_inkWidth), _inkColor);
+                    "粗细", 1, 24, (int)Math.Round(_shapeWidth), _inkColor);
                 break;
 
             case PillAction.Arrow:
                 _fly.Configure(null, kind, false, false,
-                    "粗细", 1, 24, (int)Math.Round(_inkWidth), _inkColor);
+                    "粗细", 1, 24, (int)Math.Round(_arrowWidth), _inkColor);
                 break;
 
             case PillAction.Pen:
@@ -1711,7 +2354,7 @@ public sealed class OverlaySession : IDisposable
                         new ToolFlyout.ToolButton(Core.AnnotationKind.Number, IconKind.Number),
                     },
                     kind, false, false,
-                    "大小", 12, 72, (int)Math.Round(_inkFontSize), _inkColor);
+                    "大小", 12, 72, Math.Clamp(textSize, 12, 72), _inkColor);
                 break;
 
             case PillAction.Stipple:
@@ -1759,6 +2402,71 @@ public sealed class OverlaySession : IDisposable
         Redraw();
     }
 
+    /// <summary>
+    /// 样式变更同时作用于"已选中元素"。
+    ///
+    /// 之前这些回调只改 `_inkColor/_inkWidth` 等默认值，效果仅体现在"下一个"新元素上，
+    /// 于是画完再选中去改颜色/粗细/填充完全没有反应 —— 这正是"编辑完成后无法再修改"的根因。
+    /// </summary>
+    private void ApplyStyleChange(Color? color = null, float? width = null,
+                                  float? shapeWidth = null, float? arrowWidth = null,
+                                  float? fontSize = null, bool? filled = null)
+    {
+        if (color is { } c)
+        {
+            _inkColor = c;
+            if (_selected != null) _selected.Stroke = c;
+        }
+
+        if (width is { } w)
+        {
+            _inkWidth = w;
+            if (_selected is Core.PenAnnotation or Core.MosaicAnnotation or Core.BlurAnnotation)
+                _selected.StrokeWidth = w;
+        }
+
+        if (shapeWidth is { } sw)
+        {
+            _shapeWidth = sw;
+            if (_selected is Core.RectAnnotation or Core.EllipseAnnotation or Core.LineAnnotation)
+                _selected.StrokeWidth = sw;
+        }
+
+        if (arrowWidth is { } aw)
+        {
+            _arrowWidth = aw;
+            if (_selected is Core.ArrowAnnotation) _selected.StrokeWidth = aw;
+        }
+
+        if (fontSize is { } fs)
+        {
+            _inkFontSize = fs;
+            switch (_selected)
+            {
+                case Core.TextAnnotation t: t.FontSize = fs; break;
+                // 序号的大小由 Radius 决定，与字号无关；这里必须换算，
+                // 否则文字工具弹层里的"大小"滑杆对序号完全无效。
+                case Core.NumberAnnotation n:
+                    n.Radius = Math.Clamp(fs * NumberRadiusPerFont, 6f, 120f);
+                    break;
+            }
+        }
+
+        if (filled is { } f)
+        {
+            _inkFill = f;
+            switch (_selected)
+            {
+                case Core.RectAnnotation r: r.Filled = f; break;
+                case Core.EllipseAnnotation e: e.Filled = f; break;
+            }
+        }
+
+        if (_selected != null) _inkRevision++;
+        // 滑杆拖动同样来自钩子回调栈：同步整帧渲染会把回调拖长，改为合帧投递。
+        RequestRedraw();
+    }
+
     /// <summary>次级胶囊宽度：固定值（不随选区/主胶囊缩放）。</summary>
     private const int FlyoutWidth = 300;
 
@@ -1768,11 +2476,15 @@ public sealed class OverlaySession : IDisposable
         fly.ToolPicked += kind => SetTool(kind);
         fly.SliderChanged += v =>
         {
-            if (_flyOwner == PillAction.Text) _inkFontSize = v;
-            else _inkWidth = v;
-            Redraw();
+            switch (_flyOwner)
+            {
+                case PillAction.Text: ApplyStyleChange(fontSize: v); break;
+                case PillAction.Shape: ApplyStyleChange(shapeWidth: v); break;
+                case PillAction.Arrow: ApplyStyleChange(arrowWidth: v); break;
+                default: ApplyStyleChange(width: v); break;
+            }
         };
-        fly.FillToggled += filled => { _inkFill = filled; Redraw(); };
+        fly.FillToggled += filled => ApplyStyleChange(filled: filled);
         fly.SwatchClicked += ShowColorPicker;
         fly.Changed += OnChromeChanged;
         return fly;
@@ -1788,10 +2500,9 @@ public sealed class OverlaySession : IDisposable
 
         _popup = new ColorPickerChrome(_inkColor, c =>
         {
-            _inkColor = c;
             _fly?.SetSwatch(c);
+            ApplyStyleChange(color: c);   // 已选中元素同步改色
             DismissPopup();
-            Redraw();
         }, capsuleH);
         _popup.Changed += OnChromeChanged;
         _popup.CustomColorRequested += ShowCustomColorDialog;
@@ -1848,8 +2559,8 @@ public sealed class OverlaySession : IDisposable
             // 必须以浮层为所有者：否则模态框会落在全屏置顶浮层下面看不见。
             if (dlg.ShowDialog(owner) == DialogResult.OK)
             {
-                _inkColor = dlg.Color;
                 _fly?.SetSwatch(dlg.Color);
+                ApplyStyleChange(color: dlg.Color);   // 已选中元素同步改色
                 DismissPopup();
                 Log.Info($"[picker] 自定义颜色确认 #{dlg.Color.R:X2}{dlg.Color.G:X2}{dlg.Color.B:X2}");
             }
@@ -1963,6 +2674,8 @@ public sealed class OverlaySession : IDisposable
         _active = null;
         _downConsumed = false;
         _modalOpen = false;
+        _movingAnnotation = false;
+        _scalingText = false;
     }
 
     private void StartTextTask(bool translate)
@@ -2207,6 +2920,7 @@ public sealed class OverlaySession : IDisposable
         {
             if (_strokes[i] is not Core.TranslationAnnotation old) continue;
             _strokes.RemoveAt(i);
+            if (ReferenceEquals(_selected, old)) _selected = null;
             old.ReleaseCachedResources();
             _inkRevision++;
         }
@@ -2280,7 +2994,7 @@ public sealed class OverlaySession : IDisposable
         float t = Math.Clamp((x - slider.Left) / (float)Math.Max(1, slider.Width), 0f, 1f);
         int limit = Math.Min(Math.Min(Selection.Width, Selection.Height) / 2, 400);
         Radius = (int)Math.Round(t * limit);
-        Redraw();
+        RequestRedraw();   // 钩子栈上只投递，避免每移动一像素就整帧渲染
     }
 
     /// <summary>
@@ -2343,6 +3057,16 @@ public sealed class OverlaySession : IDisposable
         // 次级胶囊的滑块拖动结束（同层手绘控件）
         _fly?.PointerUp();
 
+        // 拖动/缩放选中元素结束
+        if (_movingAnnotation || _scalingText)
+        {
+            _movingAnnotation = false;
+            _scalingText = false;
+            UpdateCursor(p);
+            Redraw();
+            return;
+        }
+
         if (_active != null)
         {
             // 不要再按"点数 < 3 且时间 < 400ms"判为假事件直接 return：
@@ -2353,9 +3077,16 @@ public sealed class OverlaySession : IDisposable
             if (!Ui.OverlayInk.IsValid(_active))
             {
                 _strokes.Remove(_active);
+                if (ReferenceEquals(_selected, _active)) _selected = null;
                 _active.ReleaseCachedResources();
-                _inkRevision++;
             }
+            else
+            {
+                // 画完立即进入选中态：可马上拖 8 个控制点调大小、改颜色、再次编辑，
+                // 不必"再点一下"才出现选框（与文字工具保持一致）。
+                _selected = _active;
+            }
+
             _active = null;
             _inkActive = false;
             // 这一笔从"草稿"变成"已提交"：缓存需要把它纳入，再重画
@@ -2662,13 +3393,50 @@ public sealed class OverlaySession : IDisposable
         // 不能被浮层当成"取消截图/确认保存"，否则会话会在模态框仍打开时被结束。
         if (_finished || _modalOpen) return;
 
+        // 文字编辑中：键盘本应由输入窗接收。若焦点意外仍在浮层（不可见输入窗未激活），
+        // Esc 只能"退出文字编辑"，其余按键一律忽略 ——
+        // 否则 Enter 会结束整个截图、Delete 会把正在编辑的文字删掉。
+        if (_editingText != null)
+        {
+            if (e.KeyCode == Keys.Escape)
+            {
+                CommitTextEdit(true);
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+            return;
+        }
+
         switch (e.KeyCode)
         {
             case Keys.Escape:
+                // 分层退出：先取消元素选中，再退出截图会话
+                if (_selected != null)
+                {
+                    _selected = null;
+                    Redraw();
+                    e.Handled = true;
+                    break;
+                }
                 Selection = Rectangle.Empty;
                 _finished = true;
                 e.Handled = true;
                 break;
+
+            case Keys.Delete:
+                // 删除选中元素（与常规编辑器一致）
+                if (_selected != null)
+                {
+                    DropRedo();
+                    _strokes.Remove(_selected);
+                    _selected.ReleaseCachedResources();
+                    _selected = null;
+                    _inkRevision++;
+                    Redraw();
+                    e.Handled = true;
+                }
+                break;
+
             case Keys.Enter:
                 if (Selection.Width > 0) Finish();
                 e.Handled = true;
@@ -2809,9 +3577,45 @@ public sealed class OverlaySession : IDisposable
         // 标注变化（含正在绘制）也要算"有变化"，否则会在下面提前 continue
         bool inkChanged = _active != null || _strokes.Count != _lastStrokeCount;
 
+        // 编辑中的文字每帧都在变，但 _inkRevision 保持不变（避免重建笔画缓存），
+        // 所以必须单独把它的新旧包围盒并进脏区；编辑结束时也要擦掉残余的光标与边框。
+        Rectangle editingDirty = Rectangle.Empty;
+        if (_editingText != null)
+        {
+            var cur = Rectangle.Round(AnnotationBounds(_editingText));
+            cur.Width = Math.Max(cur.Width, OverlayForm.EditBoxMinWidth);
+            cur.Height = Math.Max(cur.Height, 20);
+            cur.Inflate(10, 10);
+            editingDirty = cur;
+            if (!_lastEditingBounds.IsEmpty) editingDirty = Union(editingDirty, _lastEditingBounds);
+            _lastEditingBounds = cur;
+        }
+        else if (!_lastEditingBounds.IsEmpty)
+        {
+            editingDirty = _lastEditingBounds;
+            _lastEditingBounds = Rectangle.Empty;
+        }
+
+        // 标注内容变化（拖动/缩放/改色/改字号/重译）只递增 _inkRevision，不改变笔画数量。
+        // 必须单独检测并把新旧包围盒并入脏区，否则 Render 根本不会被调用 —— 画面不跟手。
+        bool inkRevisionChanged = _inkRevision != _lastInkRevision;
+        Rectangle inkDirty = Rectangle.Empty;
+        if (inkRevisionChanged)
+        {
+            var cur = _selected != null ? Rectangle.Round(AnnotationBounds(_selected)) : Rectangle.Empty;
+            if (!cur.IsEmpty) cur.Inflate(6, 6);
+            inkDirty = cur;
+            if (!_lastInkDirty.IsEmpty) inkDirty = Union(inkDirty, _lastInkDirty);
+            _lastInkDirty = cur;
+        }
+
         bool anyChange = selectionChanged || cursorChanged || snapChanged || hoverChanged
                          || radiusChanged || radiusBarChanged || shadowChanged
-                         || dragEnded || inkChanged;
+                         || dragEnded || inkChanged || inkRevisionChanged || !editingDirty.IsEmpty;
+
+        // 元素选中框的出现/消失也要触发重绘（它画在选区之上）
+        bool inkSelectionChanged = !ReferenceEquals(_selected, _lastSelectedAnnotation);
+        anyChange |= inkSelectionChanged;
 
         // 同层手绘控件：矩形、可见性、悬停提示变化都要重画。
         // 先保存旧值：下面算脏区时必须用"旧矩形"擦掉残留，不能先用当前值覆盖。
@@ -2882,7 +3686,14 @@ public sealed class OverlaySession : IDisposable
             f.ShadowEnabled = ShadowEnabled;
             f.Ink = _strokes;
             f.InkRevision = _inkRevision;
-            f.ActiveInk = _active;
+            // 编辑中的文字走"活跃绘制"通道：不进缓存，所以缓存不必因每个字符重建
+            f.ActiveInk = _active ?? (Core.Annotation?)_editingText;
+            f.EditingText = _editingText;
+            f.EditingCursorPhase = _editingCursorPhase;
+            // 编辑文字时不画选框与 8 个手柄：它们会挡住文字，也会干扰"看到自己正在打什么"
+            f.SelectedBounds = (_editingText == null && _selected != null)
+                ? Rectangle.Round(AnnotationBounds(_selected))
+                : Rectangle.Empty;
             f.CursorPos = _current;
             f.SnapHint = _snapHint;
             f.Dragging = _dragging;
@@ -2922,6 +3733,19 @@ public sealed class OverlaySession : IDisposable
             // 画面看起来"什么都没变"（分层窗口没有系统重绘兜底）。
             if (inkChanged && Selection.Width > 8)
                 dirty = Union(dirty, Selection);
+
+            // 选中框/缩放手柄画在选区之上，选中态变化时整块选区失效
+            if (inkSelectionChanged && Selection.Width > 8)
+                dirty = Union(dirty, Selection);
+
+            // 编辑中的文字只需重绘自身新旧区域，不必整块选区重画
+            if (!editingDirty.IsEmpty)
+                dirty = Union(dirty, editingDirty);
+
+            // 被拖动/缩放/改样式的标注：只失效它自己的新旧包围盒。
+            // 老位置靠 _lastInkDirty 擦除，无需整块选区重画。
+            if (!inkDirty.IsEmpty)
+                dirty = Union(dirty, inkDirty);
 
             // 胶囊（含悬停高亮）：矩形或悬停格位变化都重画
             if (_pillScreen != _lastPillScreen || _pillHover != _lastPillHover)
@@ -2999,6 +3823,8 @@ public sealed class OverlaySession : IDisposable
         _lastMagVisible = magNow;
         _lastRadiusBarScreen = RadiusBarScreen;
         _lastShadowEnabled = ShadowEnabled;
+        _lastSelectedAnnotation = _selected;
+        _lastInkRevision = _inkRevision;
         _chromeDirty = false;
 
         // 记录本帧耗时：供背压节流估算最小帧间隔。

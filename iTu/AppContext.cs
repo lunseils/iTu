@@ -408,7 +408,9 @@ public sealed class AppContext : ApplicationContext
                 if (SynchronizationContext.Current == null)
                     SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
 
-                var session = new OverlaySession(_settings, mode);
+                // 会话内部持有全局鼠标钩子与全屏浮层：Run 抛异常时也必须释放，
+                // 否则钩子不摘会持续拖慢整个系统的输入（2026-12-09 M1）。
+                using var session = new OverlaySession(_settings, mode);
                 bool ok = session.Run(mode);
                 var result = session.Result;
                 var recordRequested = session.RecordRequested;
@@ -416,7 +418,6 @@ public sealed class AppContext : ApplicationContext
                 var pinRequested = session.PinRequested;
                 var shareRequested = session.ShareRequested;
                 var selection = session.Selection;
-                session.Dispose();
 
                 // 收尾必须回 UI 线程：托盘气泡、Toast、PinWindow、分享菜单都绑定主线程
                 BeginInvokeSafe(() => FinishCapture(

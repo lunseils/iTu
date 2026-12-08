@@ -27,6 +27,7 @@ public sealed class OcrResultForm : Form
     private static readonly Color IconIdle = Color.FromArgb(185, 185, 185);
     private static readonly Color IconHover = Color.FromArgb(245, 245, 245);
 
+    private readonly ToolTip _tip = new();
     private readonly Bitmap _image;
     private readonly string _content;
     private Bitmap? _display;               // 按当前倍率重采样后的位图（真正改变像素尺寸）
@@ -260,10 +261,9 @@ public sealed class OcrResultForm : Form
         _maxButton.Click += (_, _) => ToggleMaximize();
         _closeButton.Click += (_, _) => Close();
 
-        var tip = new ToolTip();
-        tip.SetToolTip(_minButton, "最小化");
-        tip.SetToolTip(_maxButton, "最大化");
-        tip.SetToolTip(_closeButton, "关闭");
+        _tip.SetToolTip(_minButton, "最小化");
+        _tip.SetToolTip(_maxButton, "最大化");
+        _tip.SetToolTip(_closeButton, "关闭");
     }
 
     private void LayoutContent()
@@ -542,6 +542,7 @@ public sealed class OcrResultForm : Form
             _display?.Dispose();
             _text.ContextMenuStrip?.Dispose();
             _copyButton.Dispose();
+            _tip.Dispose();
         }
         base.Dispose(disposing);
     }

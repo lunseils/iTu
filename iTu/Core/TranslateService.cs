@@ -34,6 +34,8 @@ public static class TranslateService
         IReadOnlyList<string> lines, AppSettings settings, CancellationToken ct = default)
     {
         var result = new string[lines.Count];
+        // 空行不会进入去重表，必须预先填成空串，保证「返回与入参等长、空行对应空串」的契约。
+        Array.Fill(result, string.Empty);
         if (lines.Count == 0) return result;
 
         // ---- 1) 去重 ----

@@ -140,6 +140,18 @@ public sealed class OverlayForm : Form
     /// </summary>
     public void Render(Rectangle? dirtyScreen)
     {
+        // 分层窗口没有 OnPaint 路径，渲染异常若穿出 WndProc 会直接终结会话。
+        // 这里加帧级兜底：单帧失败只丢一帧，下一帧脏区仍可自愈。
+        try { RenderCore(dirtyScreen); }
+        catch (Exception ex)
+        {
+            try { _surfaceGraphics?.ResetClip(); } catch { }
+            Log.Info($"[layer] 渲染帧失败: {ex.Message}");
+        }
+    }
+
+    private void RenderCore(Rectangle? dirtyScreen)
+    {
         if (!IsHandleCreated || PixelSize.Width <= 0 || PixelSize.Height <= 0) return;
 
         // 几何只在 Prepare / WM_DPICHANGED 时同步：会话期间窗口不移动，
@@ -161,8 +173,8 @@ public sealed class OverlayForm : Form
         PaintFrame(g, clip, full);
         g.ResetClip();
 
-        // 像素已由 GDI+ 直接写进 DIB，这里只做一次合成提交（无 LockBits / 无拷贝）
-        _buffer.Present(Handle, PixelOrigin);
+        // 把脏区像素拷进 DIB 后提交（只拷脏区行段，不再整屏搬运）
+        _buffer.Present(Handle, _surface!, PixelOrigin, clip);
     }
 
     private void EnsureSurface()
@@ -170,27 +182,10 @@ public sealed class OverlayForm : Form
         var size = PixelSize;
         if (_surface != null && _surface.Width == size.Width && _surface.Height == size.Height) return;
 
-        // 顺序很重要：先释放引用旧 DIB 的 Bitmap/Graphics，再让 buffer 替换 DIB
         _surfaceGraphics?.Dispose();
         _surfaceGraphics = null;
         _surface?.Dispose();
-        _surface = null;
-
-        var bits = _buffer.EnsureSurface(size.Width, size.Height);
-        if (bits == IntPtr.Zero)
-        {
-            // 建 DIB 失败：退回托管位图。Present 会因没有 DIB 而跳过，
-            // 但至少不会空引用崩溃（正常环境不会走到这里）。
-            _surface = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
-        }
-        else
-        {
-            // 直接包裹 DIB 内存：GDI+ 的绘制即时写进 DIB，
-            // 提交时不再需要 LockBits + 整块拷贝。
-            _surface = new Bitmap(size.Width, size.Height, size.Width * 4,
-                PixelFormat.Format32bppPArgb, bits);
-        }
-
+        _surface = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
         _surfaceGraphics = Graphics.FromImage(_surface);
         _surfaceGraphics.Clear(Color.Transparent);
     }
@@ -235,6 +230,27 @@ public sealed class OverlayForm : Form
     /// 否则缓存每帧都要重建，等于没有缓存。
     /// </summary>
     public Core.Annotation? ActiveInk { get; set; }
+
+    /// <summary>
+    /// 选中元素的屏幕外框；为空表示没有选中。
+    /// 所有标注类型共用同一个选框与 8 个控制点，避免每种类型各画一套。
+    /// </summary>
+    public Rectangle SelectedBounds { get; set; }
+
+    /// <summary>
+    /// 正在编辑的文字：在文字末尾画一条光标，让用户知道输入落点。
+    /// 输入窗口完全不可见，画面上的文字由本窗体实时绘制。
+    /// </summary>
+    public Core.Annotation? EditingText { get; set; }
+
+    /// <summary>
+    /// 文字编辑框的最小宽度：空文本时也要给出一块明显的可输入区域，
+    /// 否则边框会缩成几个像素，看起来像"没有输入框"。
+    /// </summary>
+    public const int EditBoxMinWidth = 240;
+
+    /// <summary>文字光标呼吸相位（0 = 最暗，1 = 最亮），由会话的定时器驱动。</summary>
+    public float EditingCursorPhase { get; set; }
 
     /// <summary>已提交笔画的栅格缓存（与选区同尺寸，坐标原点 = 选区左上角）。</summary>
     private Bitmap? _inkLayer;
@@ -534,6 +550,52 @@ public sealed class OverlayForm : Form
                 _activeInkArr[0] = ActiveInk;
                 OverlayInk.Draw(g, _activeInkArr, new PointF(PixelOrigin.X, PixelOrigin.Y));
                 g.Restore(state);
+            }
+        }
+
+        // 4.45) 选中元素的选框与 8 个控制点（4 角 + 4 边中点，所有类型通用）
+        if (!SelectedBounds.IsEmpty)
+        {
+            var sb = ToLocal(SelectedBounds);
+            if (sb.IntersectsWith(clip))
+            {
+                using var pen = new Pen(Color.FromArgb(235, 94, 143, 246), 1.4f) { DashStyle = DashStyle.Dash };
+                g.DrawRectangle(pen, sb.X, sb.Y, sb.Width, sb.Height);
+
+                using var fill = new SolidBrush(Color.White);
+                using var ring = new Pen(Color.FromArgb(255, 94, 143, 246), 1.6f);
+                foreach (var pt in OverlaySession.GripPoints(sb))
+                {
+                    var handle = new Rectangle(pt.X - 5, pt.Y - 5, 10, 10);
+                    if (!handle.IntersectsWith(clip)) continue;
+                    g.FillEllipse(fill, handle);
+                    g.DrawEllipse(ring, handle);
+                }
+            }
+        }
+
+        // 4.46) 文字编辑框：深色虚线边框（只描边、不填充，底色保持透明），末尾画呼吸光标
+        if (EditingText is Core.TextAnnotation et)
+        {
+            var b = ToLocal(Rectangle.Round(et.Bounds));
+            var box = new Rectangle(
+                b.X - 4, b.Y - 4,
+                Math.Max(EditBoxMinWidth, b.Width + 8),
+                Math.Max(20, b.Height + 8));
+
+            if (box.IntersectsWith(clip))
+            {
+                using var borderPen = new Pen(Color.FromArgb(235, 0, 0, 0), 1.4f);   // 实线边框
+                g.DrawRectangle(borderPen, box.X, box.Y, box.Width, box.Height);
+
+                // 光标呼吸：透明度随相位在 70–255 之间平滑变化
+                float cx = et.Text.Length > 0 ? b.Right + 1 : b.Left + 1;
+                float top = b.Top + 1;
+                float bottom = Math.Max(b.Bottom - 1, top + Math.Max(12f, et.FontSize));
+
+                int alpha = (int)(70 + 185 * Math.Clamp(EditingCursorPhase, 0f, 1f));
+                using var cursorPen = new Pen(Color.FromArgb(alpha, et.Stroke), 2f);
+                g.DrawLine(cursorPen, cx, top, cx, bottom);
             }
         }
 
@@ -1039,7 +1101,8 @@ public sealed class OverlayForm : Form
     {
         if (m.Msg == WM_APP_REDRAW)
         {
-            RedrawRequested?.Invoke();
+            try { RedrawRequested?.Invoke(); }
+            catch (Exception ex) { Log.Info($"[layer] 合帧重绘失败: {ex.Message}"); }
             m.Result = IntPtr.Zero;
             return;
         }
@@ -1059,8 +1122,8 @@ public sealed class OverlayForm : Form
         {
             // 忽略系统的 DPI 建议尺寸，保持物理像素定位；
             // 下一帧 Render 会重建位图尺寸并重新同步真实几何。
-            SyncWindowMetrics();
-            Render(null);
+            try { SyncWindowMetrics(); Render(null); }
+            catch (Exception ex) { Log.Info($"[layer] DPI 切换重绘失败: {ex.Message}"); }
             m.Result = IntPtr.Zero;
             return;
         }

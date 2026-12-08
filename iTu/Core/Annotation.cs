@@ -271,6 +271,38 @@ public sealed class TextAnnotation : Annotation
     private Font? _font;
     private float _fontSizeCached = -1f;
 
+    // 尺寸缓存：命中测试、选中框、缩放手柄都以它为准
+    private SizeF _measured;
+    private string? _measuredText;
+    private float _measuredFont = -1f;
+
+    // 测量专用的共享绘图面：每敲一个字符都 new Bitmap + Graphics 会明显拖慢输入。
+    // 按线程持有，避免后台线程（OCR 写回）与 UI 线程并发使用同一 Graphics。
+    [ThreadStatic] private static Graphics? _measureGraphics;
+    [ThreadStatic] private static Bitmap? _measureSurface;
+
+    private static Graphics MeasureGraphics
+    {
+        get
+        {
+            if (_measureGraphics == null)
+            {
+                _measureSurface = new Bitmap(1, 1);
+                _measureGraphics = Graphics.FromImage(_measureSurface);
+            }
+            return _measureGraphics;
+        }
+    }
+
+    private static readonly StringFormat PathFormat = CreatePathFormat();
+
+    private static StringFormat CreatePathFormat()
+    {
+        var f = (StringFormat)StringFormat.GenericTypographic.Clone();
+        f.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces;
+        return f;
+    }
+
     private Font GetFont()
     {
         if (_font == null || Math.Abs(_fontSizeCached - FontSize) > 0.01f)
@@ -282,17 +314,120 @@ public sealed class TextAnnotation : Annotation
         return _font;
     }
 
+    /// <summary>文字占用的矩形（屏幕坐标），用于选中框与命中。</summary>
+    public RectangleF Bounds
+    {
+        get
+        {
+            var size = Measure();
+            return new RectangleF(Position.X, Position.Y, size.Width, size.Height);
+        }
+    }
+
+    /// <summary>选中框：在文字外框基础上留一点余量，避免虚线压住字形。</summary>
+    public RectangleF SelectionBounds
+    {
+        get
+        {
+            var r = Bounds;
+            r.Inflate(3f, 3f);
+            return r;
+        }
+    }
+
+    /// <summary>右下角缩放手柄（屏幕坐标，12×12），拖动它按比例改字号。</summary>
+    public RectangleF ScaleHandleBounds
+    {
+        get
+        {
+            var b = Bounds;
+            return new RectangleF(b.Right - 6f, b.Bottom - 6f, 12f, 12f);
+        }
+    }
+
+    /// <summary>
+    /// 文字尺寸（支持多行），按文本 + 字号缓存。
+    ///
+    /// 用与 <see cref="Draw"/> 完全相同的字形路径测量，而不是 MeasureString：
+    /// 后者含字体左右边距，比实际墨迹宽，会让选中框偏大、输入光标飘到文字外面。
+    /// </summary>
+    public SizeF Measure()
+    {
+        var font = GetFont();
+        if (_measuredText == Text && Math.Abs(_measuredFont - FontSize) < 0.01f && _measured.Width > 0)
+            return _measured;
+
+        var lines = Text.Length == 0 ? new[] { string.Empty } : Text.Split('\n');
+        float w = 0f, h = 0f;
+
+        var g = MeasureGraphics;
+        float lineHeight = font.GetHeight(g);
+        var family = font.FontFamily;
+        int emStyle = (int)font.Style;
+
+        foreach (var line in lines)
+        {
+            var probe = string.IsNullOrEmpty(line) ? " " : line;
+            using var path = new GraphicsPath();
+            path.AddString(probe, family, emStyle, font.Size, PointF.Empty, PathFormat);
+            var b = path.GetBounds();
+            if (b.Width > w) w = b.Width;
+        }
+
+        // 空文本/纯空格时墨迹为空，给一个最小宽度，避免命中区域退化成一条线
+        if (w < 4f) w = 4f;
+        h = lineHeight * lines.Length;
+
+        _measured = new SizeF(w, h);
+        _measuredText = Text;
+        _measuredFont = FontSize;
+        return _measured;
+    }
+
     public override void Draw(Graphics g)
     {
         if (string.IsNullOrEmpty(Text)) return;
 
         var font = GetFont();
-        using var b = new SolidBrush(Stroke);
-        g.DrawString(Text, font, b, Position);
+        var lines = Text.Split('\n');
+
+        var family = font.FontFamily;
+        float lineHeight = font.GetHeight(g);
+        int emStyle = (int)font.Style;
+
+        float y = Position.Y;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            if (line.Length > 0)
+            {
+                using var path = new GraphicsPath();
+                path.AddString(line, family, emStyle, font.Size, PointF.Empty, PathFormat);
+
+                // 用字形包围盒把整行精确对齐到 (Position.X, y)：
+                // AddString 的原点是基线，不同字体/字号的基线高度差异很大，
+                // 靠 ascent 换算会整体偏移；直接按包围盒平移可以做到像素级对齐。
+                var box = path.GetBounds();
+                if (box.Width > 0f && box.Height > 0f)
+                {
+                    using (var m = new Matrix())
+                    {
+                        m.Translate(MathF.Round(Position.X - box.X), MathF.Round(y - box.Y));
+                        path.Transform(m);
+                    }
+
+                    // 只填充、不描边（按当前需求取消文字描边效果）；
+                    // 仍用字形路径绘制，保证位置与包围盒严格一致。
+                    using var fill = new SolidBrush(Stroke);
+                    g.FillPath(fill, path);
+                }
+            }
+            y += lineHeight;
+        }
 
         if (Underline)
         {
-            var size = g.MeasureString(Text, font);
+            var size = Measure();
             using var pen = new Pen(Stroke, 1.2f);
             g.DrawLine(pen, Position.X, Position.Y + size.Height,
                              Position.X + size.Width, Position.Y + size.Height);
@@ -301,8 +436,7 @@ public sealed class TextAnnotation : Annotation
 
     public override bool HitTest(Point p)
     {
-        var size = TextRenderer.MeasureText(Text, GetFont());
-        var r = new RectangleF(Position, size);
+        var r = SelectionBounds;
         r.Inflate(4, 4);
         return r.Contains(p);
     }
@@ -312,6 +446,9 @@ public sealed class TextAnnotation : Annotation
         _font?.Dispose();
         _font = null;
         _fontSizeCached = -1f;
+        _measured = SizeF.Empty;
+        _measuredText = null;
+        _measuredFont = -1f;
     }
 
     public override Annotation Clone() => new TextAnnotation
@@ -362,9 +499,13 @@ public sealed class MosaicAnnotation : Annotation
     internal static Bitmap RenderMosaic(Bitmap source, Rectangle region, int block)
     {
         block = Math.Max(2, block);
+        // 缩放手柄可把区域放大到源图的几十倍；直接按 Rect 分配会尝试申请数百 MB
+        // 位图并抛 OOM。与源图求交后按可见区域生成，显示尺寸由 DrawImage 拉伸回去。
+        region = Rectangle.Intersect(region, new Rectangle(0, 0, source.Width, source.Height));
         var w = Math.Max(1, region.Width);
         var h = Math.Max(1, region.Height);
         var outBmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+        if (region.Width < 1 || region.Height < 1) return outBmp;
         using (var g = Graphics.FromImage(outBmp))
         {
             g.InterpolationMode = InterpolationMode.NearestNeighbor;
@@ -435,9 +576,12 @@ public sealed class BlurAnnotation : Annotation
     internal static Bitmap RenderBlur(Bitmap source, Rectangle region, int radius)
     {
         radius = Math.Clamp(radius, 1, 40);
+        // 同 RenderMosaic：区域必须与源图求交，避免超大位图分配（2026-12-09 H3）。
+        region = Rectangle.Intersect(region, new Rectangle(0, 0, source.Width, source.Height));
         var w = Math.Max(1, region.Width);
         var h = Math.Max(1, region.Height);
         var outBmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+        if (region.Width < 1 || region.Height < 1) return outBmp;
         using (var g = Graphics.FromImage(outBmp))
         {
             g.DrawImage(source, new Rectangle(0, 0, w, h), region, GraphicsUnit.Pixel);
@@ -917,6 +1061,9 @@ public sealed class TranslationAnnotation : Annotation
         _backdropKey = Rectangle.Empty;
         _font?.Dispose();
         _font = null;
+        _targetSize = -1f;   // 几何/墨迹高度变化后必须重算字号，不能沿用旧值
+        _cover = Rectangle.Empty;
+        _coverKey = Rectangle.Empty;
     }
 
     public override Annotation Clone() => new TranslationAnnotation

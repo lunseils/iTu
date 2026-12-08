@@ -79,7 +79,7 @@
 | 版本 | 目录 | 体积 | 说明 |
 |---|---|---|---|
 | **独立版**（推荐） | `dist/iTu-standalone/` | 47 MB | 内含 .NET 运行时，任何 Windows 10/11 双击即用 |
-| 轻量版 | `dist/iTu/` | 490 KB | 需要系统已安装 .NET 10 Desktop Runtime |
+| 轻量版 | `dist/iTu/` | 约 540 KB | 需要系统已安装 .NET 10 Desktop Runtime |
 
 
 ### 从源码构建
@@ -95,7 +95,8 @@ dotnet publish -c Release -r win-x64 -p:SelfContained=false \
 # 发布独立版（零依赖）
 dotnet publish -c Release -r win-x64 -p:SelfContained=true \
   -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true \
-  -p:DebugType=none -o dist/iTu-standalone
+  -p:DebugType=none -p:IncludeNativeLibrariesForSelfExtract=false \
+  -o dist/iTu-standalone
 ```
 
 #### 一键发布（推荐）
@@ -130,7 +131,7 @@ iTu/
     └── ...
 ```
 
-测试/辅助项目：`ocrgui`（UI 回归）、`inkcheck`（墨迹单测）、`verify`（核心逻辑验证）、`auditgui`、`guicheck`、`qa` 等。
+测试/辅助项目：`perfprobe`（渲染与输入性能基准）、`pngprobe`（四格式落盘与并发抢占验证）。
 
 ---
 

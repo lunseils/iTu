@@ -160,12 +160,12 @@ public sealed class SettingsForm : Form
 
         _cmbAfter.DropDownStyle = ComboBoxStyle.DropDownList;
         _cmbAfter.Items.AddRange(new object[] { "复制到剪贴板", "保存到文件", "复制并保存", "钉在桌面" });
-        _cmbAfter.SelectedIndex = (int)_settings.AfterCapture;
+        _cmbAfter.SelectedIndex = Math.Clamp((int)_settings.AfterCapture, 0, _cmbAfter.Items.Count - 1);
         Row("默认动作", _cmbAfter);
 
         _cmbFormat.DropDownStyle = ComboBoxStyle.DropDownList;
         _cmbFormat.Items.AddRange(new object[] { "PNG", "JPG", "BMP" });
-        _cmbFormat.SelectedIndex = (int)_settings.ImageFormat;
+        _cmbFormat.SelectedIndex = Math.Clamp((int)_settings.ImageFormat, 0, _cmbFormat.Items.Count - 1);
         Row("图片格式", _cmbFormat);
 
         _txtPattern.Text = _settings.FileNamePattern;
@@ -202,7 +202,7 @@ public sealed class SettingsForm : Form
 
         _cmbRecord.DropDownStyle = ComboBoxStyle.DropDownList;
         _cmbRecord.Items.AddRange(new object[] { "GIF", "MP4（需 ffmpeg）" });
-        _cmbRecord.SelectedIndex = (int)_settings.RecordFormat;
+        _cmbRecord.SelectedIndex = Math.Clamp((int)_settings.RecordFormat, 0, _cmbRecord.Items.Count - 1);
         Row("录制格式", _cmbRecord);
 
         _numFps.Minimum = 4;
@@ -498,7 +498,14 @@ public sealed class SettingsForm : Form
     {
         if (sender is not TextBox box) return;
 
-        if (e.KeyCode == Keys.Escape) { box.Text = ""; return; }
+        if (e.KeyCode == Keys.Escape)
+        {
+            box.Text = "";
+            // 不吞掉这个键就会继续走到 ProcessDialogKey → Close()，未保存的修改全丢。
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            return;
+        }
 
         var mods = new List<string>();
         if (e.Control) mods.Add("Ctrl");

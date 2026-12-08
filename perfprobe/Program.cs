@@ -34,6 +34,30 @@ internal static class Program
             return;
         }
 
+        if (args.Length > 0 && args[0] == "text")
+        {
+            TextVisualCheck();
+            return;
+        }
+
+        if (args.Length > 0 && args[0] == "defaults")
+        {
+            DefaultsVisualCheck();
+            return;
+        }
+
+        if (args.Length > 0 && args[0] == "measure")
+        {
+            MeasureBench();
+            return;
+        }
+
+        if (args.Length > 0 && args[0] == "typing")
+        {
+            TypingBench();
+            return;
+        }
+
         CopyBench();
     }
 
@@ -361,6 +385,397 @@ internal static class Program
         {
             bmp.UnlockBits(data);
         }
+    }
+
+    // ---------------------------------------------------------------- 文字工具视觉校验
+
+    private static void TextVisualCheck()
+    {
+        const int w = 900, h = 420;
+
+        using var form = new iTu.Ui.OverlayForm(new Rectangle(0, 0, w, h)) { MagnifierVisible = false };
+        form.Bounds = new Rectangle(0, 0, w, h);
+
+        using var snap = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(snap))
+        {
+            // 棋盘格底：方便看清描边是否连续、是否与字形错位
+            g.Clear(Color.FromArgb(255, 236, 239, 243));
+            using var b = new SolidBrush(Color.FromArgb(255, 198, 204, 212));
+            for (int y = 0; y < h; y += 40)
+                for (int x = 0; x < w; x += 40)
+                    if (((x / 40) + (y / 40)) % 2 == 0) g.FillRectangle(b, x, y, 40, 40);
+        }
+        form.Snapshot = snap;
+
+        form.Location = new Point(-30000, -30000);
+        form.Show();
+        form.SyncWindowMetrics();
+        form.Prepare();
+
+        var o = form.PixelOrigin;
+        var sel = new Rectangle(o.X + 20, o.Y + 20, w - 40, h - 60);
+        form.Selection = sel;
+
+        var big = new iTu.Core.TextAnnotation
+        {
+            Kind = iTu.Core.AnnotationKind.Text,
+            Text = "无描边文字 Sample 123",
+            Stroke = Color.FromArgb(255, 226, 66, 66),
+            FontSize = 40f,
+            Position = new PointF(o.X + 60, o.Y + 60)
+        };
+        var small = new iTu.Core.TextAnnotation
+        {
+            Kind = iTu.Core.AnnotationKind.Text,
+            Text = "小字号 second line",
+            Stroke = Color.FromArgb(255, 40, 44, 52),
+            FontSize = 20f,
+            Position = new PointF(o.X + 60, o.Y + 130)
+        };
+        var rect = new iTu.Core.RectAnnotation
+        {
+            Kind = iTu.Core.AnnotationKind.Rectangle,
+            Rect = new RectangleF(o.X + 520, o.Y + 60, 220, 110),
+            Stroke = Color.FromArgb(255, 40, 150, 90),
+            StrokeWidth = 3f
+        };
+        var ellipse = new iTu.Core.EllipseAnnotation
+        {
+            Kind = iTu.Core.AnnotationKind.Ellipse,
+            Rect = new RectangleF(o.X + 520, o.Y + 200, 180, 110),
+            Stroke = Color.FromArgb(255, 70, 110, 220),
+            StrokeWidth = 3f
+        };
+        var line = new iTu.Core.LineAnnotation
+        {
+            Kind = iTu.Core.AnnotationKind.Line,
+            Start = new PointF(o.X + 730, o.Y + 60),
+            End = new PointF(o.X + 840, o.Y + 170),
+            Stroke = Color.FromArgb(255, 30, 34, 42),
+            StrokeWidth = 3f
+        };
+        var number = new iTu.Core.NumberAnnotation
+        {
+            Kind = iTu.Core.AnnotationKind.Number,
+            Position = new PointF(o.X + 760, o.Y + 250),
+            Index = 1,
+            Stroke = Color.FromArgb(255, 240, 120, 40),
+            Radius = 16f
+        };
+
+        form.Ink = new List<iTu.Core.Annotation> { big, small, rect, ellipse, line, number };
+        form.InkRevision = 1;
+        form.ActiveInk = null;
+        // 选中矩形：验证"任意类型都能出现通用选框与手柄"
+        form.SelectedBounds = Rectangle.Round(rect.Rect);
+        form.Render(null);
+
+        var img = GrabRegion(form, sel);
+        var path = System.IO.Path.Combine(OutDir, "text_tool_check.png");
+        img.Save(path, ImageFormat.Png);
+
+        Console.WriteLine($"已保存：{path}");
+        Console.WriteLine($"文字1 位置=({big.Position.X - o.X},{big.Position.Y - o.Y}) 测量={big.Measure()}");
+        Console.WriteLine($"文字2 位置=({small.Position.X - o.X},{small.Position.Y - o.Y}) 测量={small.Measure()}");
+        Console.WriteLine($"选中框（矩形）= {form.SelectedBounds}");
+
+        // 编辑态：纯黑虚线边框 + 呼吸光标（两个相位各存一张，便于对比亮度）
+        form.SelectedBounds = Rectangle.Empty;
+        form.EditingText = small;
+
+        form.EditingCursorPhase = 1f;
+        form.Render(null);
+        GrabRegion(form, sel).Save(System.IO.Path.Combine(OutDir, "editbox_phase_high.png"), ImageFormat.Png);
+
+        form.EditingCursorPhase = 0f;
+        form.Render(null);
+        GrabRegion(form, sel).Save(System.IO.Path.Combine(OutDir, "editbox_phase_low.png"), ImageFormat.Png);
+
+        Console.WriteLine($"编辑框最小宽度={iTu.Ui.OverlayForm.EditBoxMinWidth} 光标两相位图已保存");
+
+        form.Hide();
+    }
+
+    // ---------------------------------------------------------------- 默认尺寸与序号缩放
+
+    /// <summary>
+    /// 校验三处默认值（形状 3 / 箭头 5 / 文字 25）与序号的"字号→半径"换算，
+    /// 并通过像素外接框量化箭头与两档序号的真实渲染尺寸。
+    /// </summary>
+    private static void DefaultsVisualCheck()
+    {
+        const int w = 920, h = 460;
+        const float ShapeW = 3f;            // 形状默认粗细
+        const float ArrowW = 5f;            // 箭头默认粗细（决定整体大小）
+        const float FontSize = 25f;         // 文字默认字号
+        const float NumberRadius = FontSize * 0.52f;   // 25 → 13，与历史默认一致
+
+        var bg = Color.FromArgb(255, 246, 247, 250);
+
+        using var form = new iTu.Ui.OverlayForm(new Rectangle(0, 0, w, h)) { MagnifierVisible = false };
+        form.Bounds = new Rectangle(0, 0, w, h);
+
+        using var snap = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(snap)) g.Clear(bg);
+        form.Snapshot = snap;
+
+        form.Location = new Point(-30000, -30000);
+        form.Show();
+        form.SyncWindowMetrics();
+        form.Prepare();
+
+        var o = form.PixelOrigin;
+        form.Selection = new Rectangle(o.X + 16, o.Y + 16, w - 32, h - 40);
+
+        var rect = new iTu.Core.RectAnnotation
+        {
+            Kind = iTu.Core.AnnotationKind.Rectangle,
+            Rect = new RectangleF(o.X + 40, o.Y + 50, 190, 100),
+            Stroke = Color.FromArgb(255, 210, 40, 40),
+            StrokeWidth = ShapeW
+        };
+        var ellipse = new iTu.Core.EllipseAnnotation
+        {
+            Kind = iTu.Core.AnnotationKind.Ellipse,
+            Rect = new RectangleF(o.X + 260, o.Y + 50, 180, 100),
+            Stroke = Color.FromArgb(255, 40, 110, 210),
+            StrokeWidth = ShapeW
+        };
+        var line = new iTu.Core.LineAnnotation
+        {
+            Kind = iTu.Core.AnnotationKind.Line,
+            Start = new PointF(o.X + 470, o.Y + 55),
+            End = new PointF(o.X + 560, o.Y + 150),
+            Stroke = Color.FromArgb(255, 32, 36, 44),
+            StrokeWidth = ShapeW
+        };
+        var arrow = new iTu.Core.ArrowAnnotation
+        {
+            Kind = iTu.Core.AnnotationKind.Arrow,
+            Start = new PointF(o.X + 610, o.Y + 60),
+            End = new PointF(o.X + 780, o.Y + 150),
+            Stroke = Color.FromArgb(255, 20, 160, 90),
+            StrokeWidth = ArrowW
+        };
+        var text = new iTu.Core.TextAnnotation
+        {
+            Kind = iTu.Core.AnnotationKind.Text,
+            Text = "默认 25 号 Default",
+            Stroke = Color.FromArgb(255, 226, 66, 66),
+            FontSize = FontSize,
+            Position = new PointF(o.X + 40, o.Y + 200)
+        };
+        var num = new iTu.Core.NumberAnnotation
+        {
+            Kind = iTu.Core.AnnotationKind.Number,
+            Position = new PointF(o.X + 330, o.Y + 260),
+            Index = 1,
+            Stroke = Color.FromArgb(255, 240, 120, 40),
+            Radius = NumberRadius
+        };
+        // 等比放大一档（模拟拖 8 控制点放大 2 倍）
+        var numBig = new iTu.Core.NumberAnnotation
+        {
+            Kind = iTu.Core.AnnotationKind.Number,
+            Position = new PointF(o.X + 450, o.Y + 260),
+            Index = 2,
+            Stroke = Color.FromArgb(255, 240, 120, 40),
+            Radius = NumberRadius * 2f
+        };
+
+        form.Ink = new List<iTu.Core.Annotation> { rect, ellipse, line, arrow, text, num, numBig };
+        form.InkRevision = 1;
+        form.ActiveInk = null;
+
+        // 先渲染"无选中"态，量化真实尺寸（避免 8 个控制点把外接框撑大）
+        form.SelectedBounds = Rectangle.Empty;
+        form.Render(null);
+        var plain = GrabRegion(form, new Rectangle(o.X, o.Y, w, h));
+
+        var arrowBox = NonBackgroundBounds(plain, new Rectangle(596, 26, 224, 154));
+        var n1Box = NonBackgroundBounds(plain, new Rectangle(296, 226, 68, 68));
+        var n2Box = NonBackgroundBounds(plain, new Rectangle(412, 222, 76, 76));
+
+        // 再渲染"选中序号"态，验证 8 个控制点
+        form.SelectedBounds = new Rectangle(
+            (int)Math.Round(num.Position.X - num.Radius), (int)Math.Round(num.Position.Y - num.Radius),
+            (int)Math.Round(num.Radius * 2), (int)Math.Round(num.Radius * 2));
+        form.Render(null);
+
+        var img = GrabRegion(form, new Rectangle(o.X, o.Y, w, h));
+        var path = System.IO.Path.Combine(OutDir, "defaults_check.png");
+        img.Save(path, ImageFormat.Png);
+
+        Console.WriteLine($"已保存：{path}");
+        Console.WriteLine($"形状默认粗细 = {ShapeW}");
+        Console.WriteLine($"箭头默认粗细 = {ArrowW}   实测外接框 = {arrowBox.Width}×{arrowBox.Height}");
+        Console.WriteLine($"文字默认字号 = {FontSize}   实测尺寸 = {text.Measure()}");
+        Console.WriteLine($"序号半径 = {NumberRadius:F2}（字号 {FontSize} × 0.52）   应 ≈ 直径 {NumberRadius * 2:F1}");
+        Console.WriteLine($"序号 1× 实测 = {n1Box.Width}×{n1Box.Height}");
+        Console.WriteLine($"序号 2× 实测 = {n2Box.Width}×{n2Box.Height}   放大倍数 ≈ {(float)n2Box.Width / Math.Max(1, n1Box.Width):F2}");
+
+        form.Hide();
+    }
+
+    /// <summary>区域内与背景不同（阈值 30）的像素外接框；背景取自区域左上角像素。</summary>
+    private static Rectangle NonBackgroundBounds(Bitmap bmp, Rectangle region)
+    {
+        region = Rectangle.Intersect(region, new Rectangle(0, 0, bmp.Width, bmp.Height));
+        if (region.Width <= 0 || region.Height <= 0) return Rectangle.Empty;
+
+        var bg = bmp.GetPixel(region.Left, region.Top);
+        int minX = int.MaxValue, minY = int.MaxValue, maxX = -1, maxY = -1;
+        for (int y = region.Top; y < region.Bottom; y++)
+        {
+            for (int x = region.Left; x < region.Right; x++)
+            {
+                var p = bmp.GetPixel(x, y);
+                int d = Math.Abs(p.R - bg.R) + Math.Abs(p.G - bg.G) + Math.Abs(p.B - bg.B);
+                if (d <= 30) continue;
+                if (x < minX) minX = x;
+                if (y < minY) minY = y;
+                if (x > maxX) maxX = x;
+                if (y > maxY) maxY = y;
+            }
+        }
+        return maxX < 0 ? Rectangle.Empty : new Rectangle(minX, minY, maxX - minX + 1, maxY - minY + 1);
+    }
+
+    // ---------------------------------------------------------------- 文字测量开销
+
+    private static void MeasureBench()
+    {
+        const int n = 400;
+        var t = new iTu.Core.TextAnnotation
+        {
+            Kind = iTu.Core.AnnotationKind.Text,
+            Text = "测试",
+            FontSize = 32f,
+            Stroke = Color.Red
+        };
+
+        for (int i = 0; i < 50; i++) { t.Text = "预热" + i; t.Measure(); }
+
+        var sw = Stopwatch.StartNew();
+        for (int i = 0; i < n; i++) { t.Text = "测量文本" + i; t.Measure(); }
+        sw.Stop();
+        double nowUs = sw.Elapsed.TotalMilliseconds / n * 1000;
+
+        // 旧实现：每次测量都新建 1×1 Bitmap + Graphics
+        using var font = new Font("Microsoft YaHei UI", 32f, FontStyle.Bold, GraphicsUnit.Pixel);
+        for (int i = 0; i < 50; i++)
+        {
+            using var wb = new Bitmap(1, 1);
+            using var wg = Graphics.FromImage(wb);
+            wg.MeasureString("预热" + i, font);
+        }
+
+        sw.Restart();
+        for (int i = 0; i < n; i++)
+        {
+            using var bmp = new Bitmap(1, 1);
+            using var g = Graphics.FromImage(bmp);
+            g.MeasureString("测量文本" + i, font);
+        }
+        sw.Stop();
+        double oldUs = sw.Elapsed.TotalMilliseconds / n * 1000;
+
+        Console.WriteLine("文字测量（含文本变化，模拟逐字符输入）");
+        Console.WriteLine($"  旧：每次新建 Bitmap+Graphics   {oldUs,7:F1} µs/次");
+        Console.WriteLine($"  新：复用线程内共享绘图面       {nowUs,7:F1} µs/次");
+        Console.WriteLine($"  每字符节省                     {oldUs - nowUs,7:F1} µs");
+    }
+
+    // ---------------------------------------------------------------- 文字输入帧耗时
+
+    private static void TypingBench()
+    {
+        const int w = 1600, h = 900;
+
+        using var form = new iTu.Ui.OverlayForm(new Rectangle(0, 0, w, h)) { MagnifierVisible = false };
+        form.Bounds = new Rectangle(0, 0, w, h);
+
+        using var snap = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(snap)) g.Clear(Color.FromArgb(255, 30, 34, 42));
+        form.Snapshot = snap;
+
+        form.Location = new Point(-30000, -30000);
+        form.Show();
+        form.SyncWindowMetrics();
+        form.Prepare();
+
+        var o = form.PixelOrigin;
+        var sel = new Rectangle(o.X + 100, o.Y + 100, 1200, 700);
+        form.Selection = sel;
+
+        var rnd = new Random(3);
+        var bg = new List<iTu.Core.Annotation>();
+        for (int i = 0; i < 20; i++)
+        {
+            var pen = new iTu.Core.PenAnnotation { Stroke = Color.FromArgb(255, 90, 200, 140), StrokeWidth = 3f };
+            float x = sel.Left + rnd.Next(40, sel.Width - 160);
+            float y = sel.Top + rnd.Next(40, sel.Height - 160);
+            for (int k = 0; k < 40; k++)
+            {
+                pen.Points.Add(new PointF(x, y));
+                x += rnd.Next(-8, 14);
+                y += rnd.Next(-8, 14);
+            }
+            bg.Add(pen);
+        }
+
+        var text = new iTu.Core.TextAnnotation
+        {
+            Kind = iTu.Core.AnnotationKind.Text,
+            Position = new PointF(o.X + 200, o.Y + 300),
+            FontSize = 36f,
+            Stroke = Color.FromArgb(255, 255, 0, 0),
+            Text = "输入中"
+        };
+
+        // A：旧行为 —— 文字也在 Ink 里，每字符 InkRevision++ 触发缓存重建 + 整选区重绘
+        var withText = new List<iTu.Core.Annotation>(bg) { text };
+        form.Ink = withText;
+        form.InkRevision = 1;
+        form.ActiveInk = null;
+        form.EditingText = text;
+        form.Render(null);
+
+        var sw = Stopwatch.StartNew();
+        for (int i = 0; i < 100; i++)
+        {
+            text.Text = "输入中的文字" + i;
+            form.InkRevision++;
+            form.Render(sel);
+        }
+        sw.Stop();
+        double oldMs = sw.Elapsed.TotalMilliseconds / 100;
+
+        // B：新行为 —— 文字走 ActiveInk，缓存不重建，只重绘文字所在区域
+        form.Ink = bg;
+        form.InkRevision = 5;
+        form.ActiveInk = text;
+        form.EditingText = text;
+        form.Render(null);
+
+        sw.Restart();
+        for (int i = 0; i < 100; i++)
+        {
+            text.Text = "输入中的文字" + i;
+            var tb = Rectangle.Round(text.Bounds);
+            tb.Inflate(10, 10);
+            form.Render(tb);
+        }
+        sw.Stop();
+        double newMs = sw.Elapsed.TotalMilliseconds / 100;
+
+        Console.WriteLine($"文字输入帧耗时（20 笔背景，选区 {sel.Width}×{sel.Height}）");
+        Console.WriteLine($"  旧：每字符重建缓存 + 整选区重绘   {oldMs,6:F3} ms");
+        Console.WriteLine($"  新：缓存不重建 + 只重绘文字区域   {newMs,6:F3} ms");
+        Console.WriteLine($"  每字符节省                        {oldMs - newMs,6:F3} ms   提速 {oldMs / Math.Max(0.001, newMs):F1}×");
+
+        form.Hide();
     }
 
     // ---------------------------------------------------------------- 端到端渲染基准
